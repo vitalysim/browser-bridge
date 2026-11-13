@@ -139,6 +139,10 @@ function isCancelled(paramsOrId: object | string | null | undefined): boolean {
   return !!id && cancelledCalls.has(id);
 }
 
+function throwIfCancelled(params: object): void {
+  if (isCancelled(params)) throw new Error("Browser request cancelled");
+}
+
 // While > now, keepalive/alarm-driven connect() calls stand down (we were replaced - see onclose).
 // A token/port change or an explicit reconnect request clears it.
 let replacedUntil = 0;
@@ -3650,6 +3654,9 @@ async function viewportMeta(tab: chrome.tabs.Tab): Promise<any> {
   try {
     const v: any = await inject(tab, () => ({
       dpr: window.devicePixelRatio || 1,
+      devicePixelRatio: window.devicePixelRatio || 1,
+      viewportOffset: { x: 0, y: 0 },
+      capture: { x: window.scrollX, y: window.scrollY, width: window.innerWidth, height: window.innerHeight },
       cssWidth: window.innerWidth,
       cssHeight: window.innerHeight,
       visibilityState: document.visibilityState,
@@ -3755,7 +3762,11 @@ async function cdpScreenshot(tab: chrome.tabs.Tab, params: any): Promise<any> {
     base64: data,
     format: outFormat,
     fellBackToJpeg: outFormat !== format || undefined,
-    dpr: pd.dpr,
+    // Keep dpr's documented image-to-CSS meaning even when it differs from the display DPR.
+    dpr: scale,
+    devicePixelRatio: pd.dpr,
+    viewportOffset: { x: clip.x - pd.sx, y: clip.y - pd.sy },
+    capture: { x: clip.x, y: clip.y, width: clip.width, height: clip.height },
     cssWidth: pd.iw,
     cssHeight: pd.ih,
     visibilityState: pd.vis,
@@ -3871,7 +3882,7 @@ function staleRefMessage(ref: number | null, v: any): string {
 // CDP nodes; plain snapshot refs and selectors are located in-page (frame- and shadow-aware) and
 // mapped to top-level viewport coordinates. A selector the in-page locate can't find falls back to
 // CDP DOM.querySelector.
-async function trustedAction(tab: chrome.tabs.Tab, action: string, ref: number | null, selector: string | null, text?: string): Promise<any> {
+async function trustedAction(tab: chrome.tabs.Tab, action: string, ref: number | null, selector: string | null, text?: string, params: any = {}): Promise<any> {
   const tabId = tab.id!;
   await ensureAttached(tabId);
   let x: number, y: number;
@@ -3893,6 +3904,7 @@ async function trustedAction(tab: chrome.tabs.Tab, action: string, ref: number |
     // the in-page locate already focused the element; a CDP-resolved node is focused via DOM.focus
     if (nodeId != null) await cmd(tabId, "DOM.focus", { nodeId });
     for (const ch of Array.from(text ?? "")) {
+      throwIfCancelled(params);
       await cmd(tabId, "Input.dispatchKeyEvent", { type: "keyDown", text: ch, unmodifiedText: ch, key: ch });
       await cmd(tabId, "Input.dispatchKeyEvent", { type: "keyUp", key: ch });
       await sleep(15); // real inter-keystroke timing
@@ -3902,6 +3914,7 @@ async function trustedAction(tab: chrome.tabs.Tab, action: string, ref: number |
   if (nodeId != null) ({ x, y } = await cdpCenter(tabId, nodeId));
   x = x!;
   y = y!;
+  throwIfCancelled(params);
   await cmd(tabId, "Input.dispatchMouseEvent", { type: "mouseMoved", x, y, buttons: 0 });
   if (action === "hover") return { hovered: true, trusted: true, x, y, ...extra };
   if (action === "click") {
@@ -3914,7 +3927,7 @@ async function trustedAction(tab: chrome.tabs.Tab, action: string, ref: number |
 
 // ---- coordinate-level trusted input (CDP Input) — for canvas / remote-desktop / game targets ----
 // Coords are CSS VIEWPORT pixels (top-left origin). Screenshots are device pixels, so map with the
-// dpr the screenshot tool returns: inputCoord = screenshotPixel / dpr.
+// dpr the screenshot tool returns: inputCoord = screenshotPixel / dpr + viewportOffset (per axis).
 // (CDP_MODS / keyInfo live in act-logic.ts - pure and unit-tested.)
 async function cdpInput(tabId: number, params: any): Promise<any> {
   const action: string = params.action;
@@ -3929,10 +3942,11 @@ async function cdpInput(tabId: number, params: any): Promise<any> {
     }
   }
   await ensureAttached(tabId);
+  throwIfCancelled(params);
   const x = params.x, y = params.y;
   const needsXY = ["mouse_move", "left_click", "right_click", "middle_click", "double_click", "left_mouse_down", "left_mouse_up", "scroll", "left_click_drag"];
   if (needsXY.includes(action) && (typeof x !== "number" || typeof y !== "number")) {
-    throw new Error(`input action '${action}' needs numeric x and y (CSS viewport pixels; divide screenshot pixels by dpr)`);
+    throw new Error(`input action '${action}' needs numeric x and y (CSS viewport pixels; divide screenshot pixels by dpr and add viewportOffset)`);
   }
 
   if (action === "mouse_move") {
@@ -3945,6 +3959,7 @@ async function cdpInput(tabId: number, params: any): Promise<any> {
     const count = action === "double_click" ? 2 : Math.max(1, params.clickCount ?? 1);
     await cmd(tabId, "Input.dispatchMouseEvent", { type: "mouseMoved", x, y, buttons: 0 });
     for (let c = 1; c <= count; c++) {
+      throwIfCancelled(params);
       await cmd(tabId, "Input.dispatchMouseEvent", { type: "mousePressed", x, y, button, buttons: mask, clickCount: c });
       await cmd(tabId, "Input.dispatchMouseEvent", { type: "mouseReleased", x, y, button, buttons: 0, clickCount: c });
     }
@@ -3964,11 +3979,17 @@ async function cdpInput(tabId: number, params: any): Promise<any> {
     await cmd(tabId, "Input.dispatchMouseEvent", { type: "mouseMoved", x, y, buttons: 0 });
     await cmd(tabId, "Input.dispatchMouseEvent", { type: "mousePressed", x, y, button: "left", buttons: 1, clickCount: 1 });
     const steps = 12;
-    for (let i = 1; i <= steps; i++) {
-      await cmd(tabId, "Input.dispatchMouseEvent", { type: "mouseMoved", x: x + ((x2 - x) * i) / steps, y: y + ((y2 - y) * i) / steps, button: "left", buttons: 1 });
-      await sleep(12);
+    let endX = x, endY = y;
+    try {
+      for (let i = 1; i <= steps; i++) {
+        throwIfCancelled(params);
+        endX = x + ((x2 - x) * i) / steps; endY = y + ((y2 - y) * i) / steps;
+        await cmd(tabId, "Input.dispatchMouseEvent", { type: "mouseMoved", x: endX, y: endY, button: "left", buttons: 1 });
+        await sleep(12);
+      }
+    } finally {
+      await cmd(tabId, "Input.dispatchMouseEvent", { type: "mouseReleased", x: endX, y: endY, button: "left", buttons: 0, clickCount: 1 });
     }
-    await cmd(tabId, "Input.dispatchMouseEvent", { type: "mouseReleased", x: x2, y: y2, button: "left", buttons: 0, clickCount: 1 });
     return { dragged: true, from: [x, y], to: [x2, y2] };
   }
   if (action === "scroll") {
@@ -3979,6 +4000,7 @@ async function cdpInput(tabId: number, params: any): Promise<any> {
   if (action === "type") {
     const text = String(params.text ?? "");
     for (const ch of Array.from(text)) {
+      throwIfCancelled(params);
       await cmd(tabId, "Input.dispatchKeyEvent", { type: "keyDown", text: ch, unmodifiedText: ch, key: ch });
       await cmd(tabId, "Input.dispatchKeyEvent", { type: "keyUp", key: ch });
       await sleep(8);
@@ -4602,6 +4624,7 @@ async function interact(tab: chrome.tabs.Tab, action: string, ref: number | null
   let pickInfo: { matchCount?: number; note?: string } = {};
   let skippedFrames = 0; // child frames that did not answer (not searched) on the latest all-frames pass
   for (;;) {
+    throwIfCancelled(params);
     if (ownerFrame == null) {
       const r = await actAllFrames(tab, [action, { ref, sel, value } satisfies BbActParams]);
       last = r.result;
@@ -4639,13 +4662,14 @@ async function interact(tab: chrome.tabs.Tab, action: string, ref: number | null
     if (last.hoverReveal && params.timeoutMs == null && Date.now() >= deadline - timeoutMs + HOVER_REVEAL_WAIT_MS) break;
     await sleep(150);
   }
+  throwIfCancelled(params);
   // Selector disambiguation info rides along when the selector matched more than one element.
   const withPick = (r: any) => (r && typeof r === "object" && (pickInfo.matchCount ?? 0) > 1 ? { ...r, matchCount: pickInfo.matchCount, note: pickInfo.note } : r);
   if (action === "click" && last?.notActionable && last.reason === "covered" && params.autoTrusted !== false && !params.noEscalate) {
     try {
       // Escalation attaches the debugger: keep a hidden tab rendering for it (ref-counted, so nesting
       // inside the click's own withLiveTab is fine) - CDP mouse input otherwise waits ~5s per event.
-      const t = await withLiveTab(tab, params, true, () => trustedAction(tab, "click", ref, sel));
+      const t = await withLiveTab(tab, params, true, () => trustedAction(tab, "click", ref, sel, undefined, params));
       return withPick({ ...t, via: "trusted", wasCovered: true, coveredBy: last.coveredBy });
     } catch (e) {
       // trusted also failed - report the covered state, and why escalation didn't help
@@ -4795,7 +4819,7 @@ async function dispatch(method: string, params: any): Promise<any> {
           let r: any;
           try {
             r = params.trusted
-              ? { ...(await trustedAction(tab, "click", params.ref ?? null, params.selector ?? null)), via: "trusted" }
+              ? { ...(await trustedAction(tab, "click", params.ref ?? null, params.selector ?? null, undefined, params)), via: "trusted" }
               : await interact(tab, "click", params.ref, params.selector, null, params);
           } catch (e) {
             watch.stop();
@@ -4817,7 +4841,7 @@ async function dispatch(method: string, params: any): Promise<any> {
       const tab = await targetTab(params.tabId);
       const result = await withLiveTab(tab, params, !!params.trusted, () =>
         params.trusted
-          ? trustedAction(tab, "hover", params.ref ?? null, params.selector ?? null)
+          ? trustedAction(tab, "hover", params.ref ?? null, params.selector ?? null, undefined, params)
           : interact(tab, "hover", params.ref, params.selector, null, params)
       );
       return withSnapshotIfRequested(tab, params, result);
@@ -4827,7 +4851,7 @@ async function dispatch(method: string, params: any): Promise<any> {
       const tab = await targetTab(params.tabId);
       const result = await withLiveTab(tab, params, !!params.trusted, () =>
         params.trusted
-          ? trustedAction(tab, "type", params.ref ?? null, params.selector ?? null, params.text)
+          ? trustedAction(tab, "type", params.ref ?? null, params.selector ?? null, params.text, params)
           : interact(tab, "type", params.ref, params.selector, params.text ?? null, params)
       );
       return withSnapshotIfRequested(tab, params, result);
@@ -5439,7 +5463,9 @@ async function dispatch(method: string, params: any): Promise<any> {
       if (!hasTarget) {
         // No target: a plain sleep of timeoutMs (default 1000ms).
         const ms = params.timeoutMs ?? 1_000;
-        await sleep(ms);
+        const end = Date.now() + ms;
+        while (Date.now() < end) { throwIfCancelled(params); await sleep(Math.min(100, end - Date.now())); }
+        throwIfCancelled(params);
         return { slept: ms };
       }
       assertScriptable(tab);
@@ -5462,6 +5488,7 @@ async function dispatch(method: string, params: any): Promise<any> {
       // Every probe is bounded: a frame that never reaches document_idle (a wedged ad/embed) or a tab
       // behind a JS dialog would otherwise never answer and stall the loop until the hub timeout.
       while (Date.now() < deadline) {
+        throwIfCancelled(params);
         const sliceEnd = Math.min(deadline, Date.now() + 1_500);
         const ids = await frameList(tab);
         const probe = (frameId: number) =>

@@ -1,76 +1,117 @@
-import { openSync, write, fsync, close } from "fs";
+import { openSync, realpathSync, write, fsync, close } from "fs";
+import { basename, dirname, join, resolve } from "path";
+import { log } from "./log.js";
 
-// A per-capture on-disk sink: appends network/WebSocket entries streamed from the extension as
-// JSON Lines (one JSON object per line). This is the *durable* record of a capture - it survives
-// the in-memory ring's NET_MAX_ENTRIES eviction and (up to the last flushed batch) an abrupt
-// service-worker death. It is NOT continuity: when the SW dies the debugger detaches and capture
-// stops until restarted. Each line is a captured request/frame row (same shape as net_get_requests),
-// so it converts to HAR/curl trivially with jq.
-//
-// Writes go through a serial promise chain rather than writeSync/fsyncSync: `append` sits on the hot
-// path of EVERY hub.call while playbook record-mode is on (hub.call -> recordSink.append), and a
-// synchronous fsync there blocks the whole Node event loop per browser action. The chain preserves
-// write ordering and still fsyncs per batch, so the durability guarantee above is unchanged - the
-// flush just no longer blocks. (The guarantee concerns *service-worker* death; the server process
-// stays alive and drains. `drain()` covers the abrupt-server-kill case at shutdown.)
+/** Injectable I/O for deterministic disk-full, short-write and fsync regression tests. */
+export interface SinkIO {
+  write(fd: number, data: Buffer, offset: number, length: number, done: (error: NodeJS.ErrnoException | null, bytes: number) => void): void;
+  sync(fd: number, done: (error: NodeJS.ErrnoException | null) => void): void;
+  close(fd: number, done: (error: NodeJS.ErrnoException | null) => void): void;
+}
+const disk: SinkIO = {
+  write: (fd, data, offset, length, done) => write(fd, data, offset, length, null, done),
+  sync: fsync,
+  close,
+};
+
+// All sink kinds and MCP clients share ownership. Reserve BEFORE truncating and retain it through
+// the last queued write and close. Resolve directory/file symlinks as well as relative path aliases.
+const owners = new Map<string, CaptureSink>();
+function canonicalPath(path: string): string {
+  const absolute = resolve(path);
+  try { return realpathSync(absolute); }
+  catch (e: any) {
+    if (e?.code !== "ENOENT") throw e;
+    return join(realpathSync(dirname(absolute)), basename(absolute));
+  }
+}
+
+/** Ordered, owner-only JSONL persistence. append queues work; drain verifies it reached disk. */
 export class CaptureSink {
   readonly path: string;
+  private readonly key: string;
   private fd: number;
   private closed = false;
-  // Serial write chain. Each append/close links onto it, so batches land in call order.
   private queue: Promise<void> = Promise.resolve();
+  private failure: Error | null = null;
+  private errorListeners = new Set<(error: Error) => void>();
+  /** Records whose complete batch was written and fsynced successfully. */
   written = 0;
+  /** Accepted records, including those still waiting for disk I/O. */
+  queued = 0;
 
-  // Opens (truncating) the file synchronously so a bad path/permission fails the net_capture_start
-  // call that created it, rather than surfacing later on an async write mid-stream.
-  constructor(path: string) {
+  constructor(path: string, private io: SinkIO = disk) {
     this.path = path;
-    this.fd = openSync(path, "w", 0o600); // owner-only (captures hold cookies/auth headers); throws on a bad path → caught by the caller
+    this.key = canonicalPath(path);
+    if (owners.has(this.key)) throw new Error(`another active capture is already writing ${path}`);
+    this.fd = openSync(path, "w", 0o600);
+    owners.set(this.key, this);
+  }
+
+  static pathInUse(path: string): boolean {
+    return owners.has(canonicalPath(path));
+  }
+
+  get error(): string | undefined { return this.failure?.message; }
+
+  onError(listener: (error: Error) => void): void {
+    this.errorListeners.add(listener);
+    if (this.failure) listener(this.failure);
+  }
+
+  private fail(error: unknown): void {
+    if (this.failure) return;
+    const detail = error instanceof Error ? error.message : String(error);
+    this.failure = Object.assign(new Error(`Capture persistence failed for ${this.path}: ${detail}`), { code: "CAPTURE_IO_ERROR" });
+    log(`[sink] ${this.failure.message}`);
+    for (const listener of this.errorListeners) {
+      try { listener(this.failure); } catch { /* status observers cannot break I/O cleanup */ }
+    }
+    this.close();
   }
 
   append(entries: any[]): void {
-    if (this.closed || !entries?.length) return;
-    let buf = "";
-    for (const e of entries) {
+    if (this.closed || this.failure || !entries?.length) return;
+    const count = entries.length;
+    const data = Buffer.from(entries.map((e) => {
+      try { return JSON.stringify(e) + "\n"; }
+      catch { return JSON.stringify({ kind: "error", note: "unserializable capture entry" }) + "\n"; }
+    }).join(""));
+    this.queued += count;
+    this.queue = this.queue.then(async () => {
+      if (this.failure) return;
       try {
-        buf += JSON.stringify(e) + "\n";
-      } catch {
-        buf += JSON.stringify({ kind: "error", note: "unserializable capture entry" }) + "\n";
-      }
-    }
-    // Counted synchronously: closeCaptureSink/closeSessionSink/stopRecording read `written`
-    // immediately after close(), before the chain has necessarily drained.
-    this.written += entries.length;
-    this.queue = this.queue.then(() => this.writeAndSync(buf)).catch(() => {
-      /* best-effort, as before - a failed batch must not break the chain for later ones */
-    });
-  }
-
-  // Flush to the OS per batch so a partial file is valid up to the last complete line if the
-  // process/SW dies. (Per-batch, not per-line - batches arrive ~every 300ms.)
-  private writeAndSync(buf: string): Promise<void> {
-    return new Promise<void>((resolve) => {
-      write(this.fd, buf, () => {
-        fsync(this.fd, () => resolve()); // fsync best-effort
-      });
+        let offset = 0;
+        while (offset < data.length) {
+          const bytes = await new Promise<number>((resolve, reject) => {
+            this.io.write(this.fd, data, offset, data.length - offset, (error, bytes) => error ? reject(error) : resolve(bytes));
+          });
+          if (!(bytes > 0 && bytes <= data.length - offset)) throw new Error("disk write made no progress");
+          offset += bytes;
+        }
+        await new Promise<void>((resolve, reject) => this.io.sync(this.fd, (error) => error ? reject(error) : resolve()));
+        this.written += count;
+      } catch (e) { this.fail(e); }
     });
   }
 
   close(): void {
     if (this.closed) return;
     this.closed = true;
-    // Chained, not immediate: closing the fd before queued writes drain would lose them.
-    this.queue = this.queue.then(
-      () =>
-        new Promise<void>((resolve) => {
-          close(this.fd, () => resolve()); // already gone / bad fd → ignore
-        })
-    );
+    this.queue = this.queue.then(() => new Promise<void>((resolve) => {
+      this.io.close(this.fd, (error) => {
+        if (error) this.fail(error);
+        if (owners.get(this.key) === this) owners.delete(this.key);
+        this.errorListeners.clear();
+        resolve();
+      });
+    }));
   }
 
-  // Resolves once every queued write (and the close, if issued) has hit disk. For graceful
-  // shutdown and for tests that need to read the file back.
-  drain(): Promise<void> {
-    return this.queue;
+  async drain(): Promise<void> {
+    // A failing write can enqueue close while this drain is waiting. Include that cleanup too.
+    let current: Promise<void>;
+    do { current = this.queue; await current; } while (current !== this.queue);
+    if (this.failure) throw this.failure;
   }
 }

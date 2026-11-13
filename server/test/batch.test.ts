@@ -22,6 +22,43 @@ function bridge(clickResult: any = { clicked: true }) {
 const run = async (b: ReturnType<typeof fakeBridge>, args: any) =>
   parse((await captureStderr(() => b.invoke("browser_batch", args))).value);
 
+test("cancellation stops later steps even with continueOnError", async () => {
+  const abort = new AbortController();
+  const b = fakeBridge({
+    click: () => { abort.abort(); return { clicked: true }; },
+    type: () => ({ typed: true }),
+  });
+  const out = await b.invoke("browser_batch", { actions: [
+    { name: "click", input: { selector: "#start" }, continueOnError: true },
+    { name: "type", input: { selector: "#input", text: "must not run" } },
+  ] }, { signal: abort.signal });
+  assert.equal(out.isError, true);
+  assert.match(out.content[0].text, /Error \[CANCELLED\]/);
+  assert.deepEqual(b.calls.map((c) => c.method), ["click"]);
+});
+
+test("already-cancelled requests never invoke their first handler", async () => {
+  const b = bridge();
+  const out = await b.invoke("browser_batch", { actions: [{ name: "click", input: { selector: "#go" } }] }, { signal: AbortSignal.abort() });
+  assert.equal(out.isError, true);
+  assert.equal(b.calls.length, 0);
+});
+
+test("batch preserves image content, metadata and step-to-image indexes", async () => {
+  const b = fakeBridge({ screenshot: () => ({ base64: "iVBORw0KGgo=", format: "png", dpr: 2, cssWidth: 100, cssHeight: 50 }) });
+  const out = await b.invoke("browser_batch", { actions: [
+    { name: "screenshot", input: {} }, { name: "screenshot", input: {} },
+  ] });
+  const value = parse(out);
+  assert.equal(value.executed, 2);
+  assert.match(value.results[0].result, /dpr 2/);
+  assert.deepEqual(value.results.map((r: any) => r.imageIndexes), [[0], [1]]);
+  const images = out.content.filter((c: any) => c.type === "image");
+  assert.equal(images.length, 2);
+  assert.equal(images[0].data, "iVBORw0KGgo=");
+  assert.equal(images[0].mimeType, "image/png");
+});
+
 test("a clean batch runs every step", async () => {
   const r = await run(bridge(), {
     actions: [

@@ -19,6 +19,7 @@ import { renderAxSnapshot, type AxSnapshot } from "./ax.js";
 import { registerEmulateTools } from "./emulate.js";
 import { downloadVerdict, DEFAULT_STALL_MS } from "./download-watch.js";
 import { inputHubTimeout, SCREENSHOT_HUB_TIMEOUT_MS } from "./timeouts.js";
+import { requestSignal, throwIfCancelled, withRequestSignal } from "./request-context.js";
 import {
   DEFAULT_INCLUDE,
   defaultWatchOpts,
@@ -202,10 +203,10 @@ export async function startWatchNetCapture(hub: ExtensionHub, session: WatchSess
   if (!cfg || session.netTabs.has(tabId)) return null;
   session.netTabs.add(tabId); // claim it first: a burst of events must not race two attaches
   const path = `${cfg.basePath}.net.${tabId}.jsonl`;
-  if (hub.captureSinkPathInUse(path)) return path;
-  mkdirSync(dirname(path), { recursive: true });
-  const sink = new CaptureSink(path);
+  let sink: CaptureSink | undefined;
   try {
+    mkdirSync(dirname(path), { recursive: true });
+    sink = new CaptureSink(path);
     const r = await hub.call("net_capture_start", {
       tabId,
       persist: true,
@@ -218,8 +219,9 @@ export async function startWatchNetCapture(hub: ExtensionHub, session: WatchSess
     hub.registerCaptureSink(r.tabId, sink);
     return path;
   } catch (e) {
-    sink.close();
     session.netTabs.delete(tabId);
+    sink?.close();
+    await sink?.drain();
     throw e;
   }
 }
@@ -382,10 +384,9 @@ export function registerTools(server: McpServer, hub: ExtensionHub, version = "0
   // Every registered tool, so browser_batch can invoke the SAME handler the MCP layer would - no
   // duplicated dispatch logic to drift. The schema is kept because calling a handler directly
   // bypasses the SDK's own zod validation, so batch must re-validate each item itself.
-  const registry = new Map<string, { schema: z.ZodRawShape; handler: (args: any) => Promise<any> }>();
+  const registry = new Map<string, { schema: z.ZodRawShape; handler: (args: any, extra?: any) => Promise<any> }>();
 
-  // `extra` carries the SDK's per-request context, notably an AbortSignal. Only watch_read uses it
-  // (to end a long poll when the client cancels); every other handler ignores the second argument.
+  // Async request context carries the SDK's AbortSignal through every nested hub call.
   const tool = (
     name: string,
     description: string,
@@ -416,7 +417,10 @@ export function registerTools(server: McpServer, hub: ExtensionHub, version = "0
     registry.set(name, { schema: inputSchema, handler: wrapped });
     server.registerTool(name, { description, inputSchema }, async (args: any, extra: any) => {
       try {
-        return await wrapped(args, extra);
+        return await withRequestSignal(extra?.signal, async () => {
+          throwIfCancelled();
+          return wrapped(args, extra);
+        });
       } catch (err) {
         return errorResult(err);
       }
@@ -648,7 +652,7 @@ export function registerTools(server: McpServer, hub: ExtensionHub, version = "0
     "Raw COORDINATE-level trusted input via CDP Input - for targets the element-based click/fill/type can't reach: " +
       "a <canvas> remote desktop (VNC/RDP/Amazon DCV), a game, a WebGL/drawing app. Coordinates are CSS VIEWPORT " +
       "pixels (top-left origin); since screenshots are DEVICE pixels, map them with the dpr the screenshot tool " +
-      "returns: inputCoord = screenshotPixel / dpr. Trusted (isTrusted) events via chrome.debugger, so it shows the " +
+      "returns: inputCoord = screenshotPixel / dpr + viewportOffset (per axis; offset is zero for viewport shots). Trusted (isTrusted) events via chrome.debugger, so it shows the " +
       "banner. Actions: mouse_move · left_click/right_click/middle_click · double_click · left_mouse_down/left_mouse_up " +
       "(held drags) · left_click_drag (x,y → x2,y2) · scroll (dx/dy at x,y) · type (per-char keystrokes to the FOCUSED " +
       "element - click the field/canvas first) · key (a key or combo like 'Enter', 'Escape', 'ctrl+c', 'ctrl+shift+k'). " +
@@ -818,7 +822,7 @@ export function registerTools(server: McpServer, hub: ExtensionHub, version = "0
       const mimeType = r.format === "jpeg" ? ("image/jpeg" as const) : ("image/png" as const);
       // Viewport/visibility metadata: dpr maps screenshot device-pixels → CSS input coords
       // (inputCoord = screenshotPixel / dpr); visibilityState + warning flag a throttled/stale frame.
-      const view = { dpr: r.dpr, cssWidth: r.cssWidth, cssHeight: r.cssHeight, visibilityState: r.visibilityState, hidden: r.hidden, hasFocus: r.hasFocus };
+      const view = { dpr: r.dpr, devicePixelRatio: r.devicePixelRatio, viewportOffset: r.viewportOffset, capture: r.capture, cssWidth: r.cssWidth, cssHeight: r.cssHeight, visibilityState: r.visibilityState, hidden: r.hidden, hasFocus: r.hasFocus };
       if (savePath) {
         writeFileSync(savePath, buf);
         return textResult({ path: savePath, bytes: buf.length, width: dims?.width, height: dims?.height, format: r.format, ...view, warning: r.warning });
@@ -826,6 +830,7 @@ export function registerTools(server: McpServer, hub: ExtensionHub, version = "0
       const meta =
         `${dims?.width ?? "?"}×${dims?.height ?? "?"} ${r.format}, ${buf.length} bytes` +
         (r.dpr ? ` · dpr ${r.dpr} · css ${r.cssWidth}×${r.cssHeight} · ${r.visibilityState}` : "") +
+        (r.viewportOffset ? ` · viewportOffset (${r.viewportOffset.x}, ${r.viewportOffset.y})` : "") +
         (r.warning ? `\n⚠ ${r.warning}` : "");
       return {
         content: [
@@ -848,7 +853,7 @@ export function registerTools(server: McpServer, hub: ExtensionHub, version = "0
       url: z.string().describe("URL of the resource to download"),
       savePath: z.string().optional().describe("Absolute destination path; if omitted, the file stays wherever Chrome's Downloads folder puts it"),
       filename: z.string().optional().describe("Initial relative filename/subpath within Chrome's Downloads directory"),
-      headers: z.record(z.string()).optional().describe("Extra request headers, e.g. Authorization"),
+      headers: z.record(z.string(), z.string()).optional().describe("Extra request headers, e.g. Authorization"),
       maxBytes: z.number().optional().describe("Cancel the download if size exceeds this (bytes). Omit for unlimited (the default)."),
       timeoutMs: z.number().optional().describe("Max time to wait for completion (default 600000 = 10 min; large/slow downloads may need more)"),
       stallTimeoutMs: z
@@ -857,40 +862,50 @@ export function registerTools(server: McpServer, hub: ExtensionHub, version = "0
         .describe(`Fail if no bytes arrive for this long (default ${DEFAULT_STALL_MS}; 0 disables). A dangerous-file prompt or a paused download fails immediately.`),
     },
     async ({ url, savePath, filename, headers, maxBytes, timeoutMs, stallTimeoutMs }) => {
-      const start = await hub.call("download_resource", { url, filename, headers }, 20_000);
+      // Retain the download id even if cancellation races creation, so cleanup can cancel it.
+      const start = await withRequestSignal(undefined, () => hub.call("download_resource", { url, filename, headers }, 20_000));
       const cap = maxBytes; // undefined = unlimited, as documented
       const overallTimeout = timeoutMs ?? 600_000;
       const deadline = Date.now() + overallTimeout;
       const progress = { lastBytes: 0, lastProgressAt: Date.now() };
       let status: any;
-      while (true) {
-        status = await hub.call("download_status", { downloadId: start.downloadId }, 10_000);
-        const v = downloadVerdict(status, progress, { now: Date.now(), cap, stallMs: stallTimeoutMs, downloadId: start.downloadId });
-        if (v.kind === "complete") break;
-        if (v.kind === "fail") {
-          if (v.cancel) await hub.call("download_cancel", { downloadId: start.downloadId }, 10_000).catch(() => {});
-          throw new Error(v.message);
+      try {
+        throwIfCancelled();
+        while (true) {
+          status = await hub.call("download_status", { downloadId: start.downloadId }, 10_000);
+          const v = downloadVerdict(status, progress, { now: Date.now(), cap, stallMs: stallTimeoutMs, downloadId: start.downloadId });
+          if (v.kind === "complete") break;
+          if (v.kind === "fail") {
+            if (v.cancel) await hub.call("download_cancel", { downloadId: start.downloadId }, 10_000).catch(() => {});
+            throw new Error(v.message);
+          }
+          if (Date.now() > deadline) {
+            throw new Error(
+              `Timed out after ${overallTimeout}ms waiting for download to complete (downloadId ${start.downloadId} may still be running - check chrome://downloads or retry).`
+            );
+          }
+          await sleep(750);
         }
-        if (Date.now() > deadline) {
-          throw new Error(
-            `Timed out after ${overallTimeout}ms waiting for download to complete (downloadId ${start.downloadId} may still be running - check chrome://downloads or retry).`
-          );
+        throwIfCancelled();
+        let outPath = status.filename;
+        if (savePath && savePath !== status.filename) {
+          try {
+            renameSync(status.filename, savePath);
+          } catch (e) {
+            if ((e as NodeJS.ErrnoException).code === "EXDEV") {
+              copyFileSync(status.filename, savePath);
+              unlinkSync(status.filename);
+            } else throw e;
+          }
+          outPath = savePath;
         }
-        await sleep(750);
+        return textResult({ path: outPath, bytes: status.fileSize ?? status.bytesReceived, mimeType: status.mime, url });
+      } catch (error) {
+        if (requestSignal()?.aborted) {
+          await withRequestSignal(undefined, () => hub.call("download_cancel", { downloadId: start.downloadId }, 10_000)).catch(() => {});
+        }
+        throw error;
       }
-      let outPath = status.filename;
-      if (savePath && savePath !== status.filename) {
-        try {
-          renameSync(status.filename, savePath);
-        } catch (e) {
-          if ((e as NodeJS.ErrnoException).code === "EXDEV") {
-            copyFileSync(status.filename, savePath);
-            unlinkSync(status.filename);
-          } else throw e;
-        }
-        outPath = savePath;
-      }
-      return textResult({ path: outPath, bytes: status.fileSize ?? status.bytesReceived, mimeType: status.mime, url });
     }
   );
 
@@ -994,6 +1009,7 @@ export function registerTools(server: McpServer, hub: ExtensionHub, version = "0
         return textResult({ ...r, persist: true, savePath });
       } catch (e) {
         sink.close();
+        await sink.drain();
         throw e;
       }
     },
@@ -1090,10 +1106,10 @@ export function registerTools(server: McpServer, hub: ExtensionHub, version = "0
       requestId: z.string().optional().describe("requestId from net_get_requests to replay"),
       url: z.string().optional().describe("Ad-hoc request URL (if no requestId)"),
       method: z.string().optional().describe("HTTP method (default GET)"),
-      headers: z.record(z.string()).optional().describe("Ad-hoc request headers"),
+      headers: z.record(z.string(), z.string()).optional().describe("Ad-hoc request headers"),
       body: z.string().optional().describe("Request body"),
       overrides: z
-        .object({ url: z.string().optional(), method: z.string().optional(), headers: z.record(z.string()).optional(), body: z.string().optional() })
+        .object({ url: z.string().optional(), method: z.string().optional(), headers: z.record(z.string(), z.string()).optional(), body: z.string().optional() })
         .optional()
         .describe("Fields to override on the base request"),
       identity: z.string().optional().describe("Send as this captured identity, or 'anon'"),
@@ -1147,7 +1163,7 @@ export function registerTools(server: McpServer, hub: ExtensionHub, version = "0
     .object({
       url: z.string().optional(),
       method: z.string().optional(),
-      headers: z.record(z.string()).optional(),
+      headers: z.record(z.string(), z.string()).optional(),
       postData: z.string().optional(),
       errorReason: z.string().optional(),
     })
@@ -1155,7 +1171,7 @@ export function registerTools(server: McpServer, hub: ExtensionHub, version = "0
   const interceptResponse = z
     .object({
       status: z.number().optional(),
-      headers: z.record(z.string()).optional(),
+      headers: z.record(z.string(), z.string()).optional(),
       body: z.string().optional(),
       bodyIsBase64: z.boolean().optional(),
     })
@@ -1238,7 +1254,7 @@ export function registerTools(server: McpServer, hub: ExtensionHub, version = "0
       template: z
         .union([
           z.string(),
-          z.object({ url: z.string(), method: z.string().optional(), headers: z.record(z.string()).optional(), body: z.string().optional() }),
+          z.object({ url: z.string(), method: z.string().optional(), headers: z.record(z.string(), z.string()).optional(), body: z.string().optional() }),
         ])
         .describe("URL string containing the marker(s), or {url,method,headers,body} with the marker(s) in any field"),
       mode: z.enum(["sniper", "pitchfork", "clusterbomb", "race"]).optional().describe("Attack type (default sniper)"),
@@ -1249,7 +1265,7 @@ export function registerTools(server: McpServer, hub: ExtensionHub, version = "0
       payload: z.string().optional().describe("race: the single payload substituted into every request"),
       raceCount: z.number().optional().describe("race: number of simultaneous requests (default 20, max 50)"),
       method: z.string().optional().describe("Default method when template is a bare URL"),
-      headers: z.record(z.string()).optional().describe("Extra/base request headers"),
+      headers: z.record(z.string(), z.string()).optional().describe("Extra/base request headers"),
       body: z.string().optional().describe("Request body when template is a bare URL"),
       concurrency: z.number().optional().describe("Parallel requests for non-race modes (default 10, max 30)"),
       identity: z.string().optional().describe("'anon' strips cookies; default uses the live session"),
@@ -1489,7 +1505,7 @@ export function registerTools(server: McpServer, hub: ExtensionHub, version = "0
       requestId: z.string().optional().describe("requestId from net_get_requests (reuses its real headers + body)"),
       url: z.string().optional().describe("Ad-hoc request URL (if no requestId)"),
       method: z.string().optional().describe("HTTP method (default GET)"),
-      headers: z.record(z.string()).optional().describe("Ad-hoc request headers"),
+      headers: z.record(z.string(), z.string()).optional().describe("Ad-hoc request headers"),
       body: z.string().optional().describe("Request body"),
       tabId: tabIdParam,
     },
@@ -1513,7 +1529,7 @@ export function registerTools(server: McpServer, hub: ExtensionHub, version = "0
     async ({ savePath }) => {
       const p = expandHome(savePath);
       mkdirSync(dirname(p), { recursive: true });
-      return textResult(hub.startRecording(p));
+      return textResult(await hub.startRecording(p));
     }
   );
 
@@ -1521,7 +1537,7 @@ export function registerTools(server: McpServer, hub: ExtensionHub, version = "0
     "playbook_record_stop",
     "Stop record mode and close the draft JSONL. Returns {saved, count} where count is the number of calls recorded.",
     {},
-    async () => textResult(hub.stopRecording() ?? { recording: false, note: "was not recording" })
+    async () => textResult((await hub.stopRecording()) ?? { recording: false, note: "was not recording" })
   );
 
   tool(
@@ -1599,7 +1615,7 @@ export function registerTools(server: McpServer, hub: ExtensionHub, version = "0
         return textResult({ ...r, eventsPath });
       } catch (e) {
         if (sink) {
-          hub.closeSessionSink(tabId);
+          await hub.closeSessionSink(tabId);
           await sink.drain();
           hub.deleteRecordingPath(tabId);
         }
@@ -1742,9 +1758,11 @@ export function registerTools(server: McpServer, hub: ExtensionHub, version = "0
       try {
         mkdirSync(dirname(out), { recursive: true });
         encodeDir = mkdtempSync(join(dirname(out), ".bb-video-"));
-        const tab = await hub.call("tab_new", { url: "file://" + htmlPath, waitUntil: "domcontentloaded" }, 30_000);
+        // Retain the temporary tab id if cancellation races creation, so finally can close it.
+        const tab = await withRequestSignal(undefined, () => hub.call("tab_new", { url: "file://" + htmlPath, waitUntil: "domcontentloaded" }, 30_000));
         tabId = tab?.tabId;
         if (tabId == null) throw new Error("could not open the replay tab");
+        throwIfCancelled();
         // Read dimensions BEFORE fitting the viewer. Older replays expose vw/vh too; their
         // synchronous renderAt is awaited via the same Promise-compatible eval path.
         let total = 0;
@@ -1808,10 +1826,12 @@ export function registerTools(server: McpServer, hub: ExtensionHub, version = "0
 
         const encoded = join(encodeDir, "video.mp4");
         await runFfmpeg(frameDir, fps, crf, encoded);
+        throwIfCancelled();
         renameSync(encoded, out); // publish only a complete video; failed renders preserve prior output
         return textResult({ saved: out, frames: nframes, fps, scale, crf, width: Math.floor(Math.round(width * scale) / 2) * 2, height: Math.floor(Math.round(height * scale) / 2) * 2, durationMs: total });
       } finally {
-        if (tabId != null) await hub.call("tab_close", { tabIds: [tabId] }, 15_000).catch(() => {});
+        // Cleanup must outlive the cancelled request; otherwise its temporary browser tab leaks.
+        if (tabId != null) await withRequestSignal(undefined, () => hub.call("tab_close", { tabIds: [tabId] }, 15_000)).catch(() => {});
         try { rmSync(frameDir, { recursive: true, force: true }); } catch { /* best-effort */ }
         if (encodeDir) try { rmSync(encodeDir, { recursive: true, force: true }); } catch { /* best-effort */ }
       }
@@ -1834,6 +1854,7 @@ export function registerTools(server: McpServer, hub: ExtensionHub, version = "0
         extension: hub.lastHello ?? undefined,
         serverVersion: version,
         warning: warning ?? undefined,
+        persistenceErrors: hub.persistenceErrors,
       });
     }
   );
@@ -2190,17 +2211,20 @@ export function registerTools(server: McpServer, hub: ExtensionHub, version = "0
       }
       // Detach every tab that got a network capture (the root plus any followed tabs), and close
       // its sink so the JSONL is complete on disk rather than truncated at the last flush.
+      const persistenceErrors: unknown[] = [];
       for (const tabId of session.netTabs) {
         try {
           await hub.call("debugger_detach", { tabId });
         } catch {
           /* tab gone or already detached */
         }
-        hub.closeCaptureSink(tabId);
+        await hub.closeCaptureSink(tabId).catch((error) => { persistenceErrors.push(error); });
       }
       session.stop(Date.now());
       const digestPath = session.digestPath;
       watchRegistry.remove(session.watchId);
+      await session.drainSink().catch((error) => { persistenceErrors.push(error); });
+      if (persistenceErrors.length) throw persistenceErrors[0];
       return textResult({
         stopped: true,
         watchId: session.watchId,
@@ -2273,13 +2297,13 @@ export function registerTools(server: McpServer, hub: ExtensionHub, version = "0
       "batch); the result reports what completed plus the failing index, tool and reason, " +
       "so a partial run is always legible. Only navigation/interaction/read tools may be batched " +
       `(${[...BATCHABLE_TOOLS].join(", ")}); anything else must be called directly so it keeps its own ` +
-      "per-call approval. Cannot be nested.",
+      "per-call approval. Screenshot images are returned as MCP image blocks; each step's imageIndexes points into the ordered image blocks (zero-based). Cannot be nested.",
     {
       actions: z
         .array(
           z.object({
             name: z.string().describe("Tool name, e.g. 'click'"),
-            input: z.record(z.any()).optional().describe("That tool's input - the same shape you'd pass calling it directly"),
+            input: z.record(z.string(), z.any()).optional().describe("That tool's input - the same shape you'd pass calling it directly"),
             continueOnError: z
               .boolean()
               .optional()
@@ -2294,18 +2318,25 @@ export function registerTools(server: McpServer, hub: ExtensionHub, version = "0
         .optional()
         .describe("Halt when a step returns {notActionable} or {filled:false} (default true). Errors always halt unless the step sets continueOnError."),
     },
-    async ({ actions, stopOnNotActionable }) => runBatch(actions, { stopOnNotActionable })
+    async ({ actions, stopOnNotActionable }, extra) => runBatch(actions, { stopOnNotActionable }, extra)
   );
 
   async function runBatch(
     actions: { name: string; input?: Record<string, any>; continueOnError?: boolean }[],
-    { stopOnNotActionable = true }: { stopOnNotActionable?: boolean } = {}
+    { stopOnNotActionable = true }: { stopOnNotActionable?: boolean } = {},
+    extra?: any
   ) {
     const results: any[] = [];
+    const images: { type: "image"; data: string; mimeType: string }[] = [];
+    const batchResult = (value: unknown) => {
+      const out = textResult(value);
+      return { ...out, content: [...out.content, ...images] };
+    };
     for (let i = 0; i < actions.length; i++) {
+      throwIfCancelled();
       const { name, input, continueOnError } = actions[i];
       const fail = (error: string, outcome: "error" | "notActionable" = "error") =>
-        textResult({ executed: results.length, total: actions.length, results, stoppedAt: i, failedTool: name, outcome, error });
+        batchResult({ executed: results.length, total: actions.length, results, stoppedAt: i, failedTool: name, outcome, error });
 
       if (name === "browser_batch") return fail("browser_batch cannot be nested.");
       const entry = registry.get(name);
@@ -2329,8 +2360,9 @@ export function registerTools(server: McpServer, hub: ExtensionHub, version = "0
 
       let out: any;
       try {
-        out = await entry.handler(args);
+        out = await entry.handler(args, extra);
       } catch (err) {
+        throwIfCancelled(); // continueOnError must never override request cancellation
         const message = err instanceof Error ? err.message : String(err);
         if (continueOnError) {
           results.push({ index: i, tool: name, error: message, outcome: "error" });
@@ -2342,10 +2374,15 @@ export function registerTools(server: McpServer, hub: ExtensionHub, version = "0
       // handler that returned isError (rather than throwing) still halts the run - and so does a
       // NORMAL result that reports failure ({notActionable}, {filled:false}, an `error` field):
       // otherwise the next step types into whatever the failed click left focused.
-      const text = out?.content?.[0]?.text ?? "";
+      throwIfCancelled();
+      const text = (out?.content ?? []).filter((c: any) => c.type === "text").map((c: any) => c.text).join("\n");
+      const imageIndexes: number[] = [];
+      for (const block of out?.content ?? []) {
+        if (block.type === "image") { imageIndexes.push(images.length); images.push(block); }
+      }
       const failure = stepFailure(out);
       if (!failure) {
-        results.push({ index: i, tool: name, result: text });
+        results.push({ index: i, tool: name, result: text, ...(imageIndexes.length ? { imageIndexes } : {}) });
         continue;
       }
       results.push(
@@ -2357,7 +2394,7 @@ export function registerTools(server: McpServer, hub: ExtensionHub, version = "0
       if (failure.outcome === "notActionable" && !stopOnNotActionable) continue;
       return fail(out?.isError ? text || `'${name}' failed.` : `'${name}' ${failure.reason}`, failure.outcome);
     }
-    return textResult({ executed: results.length, total: actions.length, results });
+    return batchResult({ executed: results.length, total: actions.length, results });
   }
 
   // Environment emulation (device / network / locale / geolocation) - self-contained in emulate.ts.
@@ -2582,6 +2619,8 @@ function ffmpegBin(): string {
 // Assemble the PNG frames (fNNNNNN.png) in `dir` into an H.264 MP4 via ffmpeg. yuv420p needs even
 // dimensions, so we round the frame down to even with a scale filter.
 function runFfmpeg(dir: string, fps: number, crf: number, out: string): Promise<void> {
+  const signal = requestSignal();
+  throwIfCancelled(signal);
   return new Promise((resolve, reject) => {
     const args = [
       "-y",
@@ -2596,7 +2635,7 @@ function runFfmpeg(dir: string, fps: number, crf: number, out: string): Promise<
       "-movflags", "+faststart",
       out,
     ];
-    const p = spawn(ffmpegBin(), args, { stdio: ["ignore", "ignore", "pipe"] });
+    const p = spawn(ffmpegBin(), args, { stdio: ["ignore", "ignore", "pipe"], signal });
     let err = "";
     p.stderr.on("data", (d) => { err += String(d); if (err.length > 12000) err = err.slice(-12000); });
     p.on("error", (e) => reject(new Error(`ffmpeg failed to start (is it installed?): ${e.message}`)));

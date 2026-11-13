@@ -3,6 +3,8 @@
 // oversized result WITHOUT producing invalid JSON an agent can't parse.
 
 export type ErrorCode =
+  | "CANCELLED"
+  | "CAPTURE_IO_ERROR"
   | "TIMEOUT"
   | "NO_EXTENSION"
   | "TAB_NOT_FOUND"
@@ -12,6 +14,8 @@ export type ErrorCode =
   | "UNKNOWN";
 
 const KNOWN_CODES: ReadonlySet<string> = new Set<ErrorCode>([
+  "CANCELLED",
+  "CAPTURE_IO_ERROR",
   "TIMEOUT",
   "NO_EXTENSION",
   "TAB_NOT_FOUND",

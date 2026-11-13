@@ -6,6 +6,7 @@ import { versionSkewWarning } from "./version.js";
 import { log } from "./log.js";
 import { NOT_CONNECTED_MESSAGE, explainTimeout } from "./result.js";
 import { WS_AUTH_VERSION, newNonce, safeEqual, srvMac, verifyAuthReply } from "./ws-auth.js";
+import { cancellationError, requestSignal, throwIfCancelled } from "./request-context.js";
 
 export const CALL_TIMEOUT_MS = 30_000;
 
@@ -46,6 +47,7 @@ interface Pending {
   reject: (e: Error) => void;
   timer: NodeJS.Timeout;
   socket: WebSocket; // the connection this call was sent on; used to reject it if that socket closes
+  cleanup: () => void;
 }
 
 /**
@@ -81,6 +83,8 @@ export class ExtensionHub {
   lastHello: { version?: string; build?: string; at: number } | null = null;
   // Active on-disk capture sinks (persist:true captures), keyed by the tab being captured.
   private captureSinks = new Map<number, CaptureSink>();
+  private retiringSinks = new Set<Promise<void>>();
+  readonly persistenceErrors: { path: string; error: string }[] = [];
   // Active session-recording sinks (rrweb events), keyed by tab. Separate map + a stream:"session"
   // discriminator so a recording and a net-capture on the SAME tab don't write to the same file.
   private sessionSinks = new Map<number, CaptureSink>();
@@ -115,7 +119,16 @@ export class ExtensionHub {
     const wss = new WebSocketServer({ noServer: true, maxPayload: WS_MAX_PAYLOAD });
 
     httpServer.on("upgrade", (req, socket, head) => {
-      const url = new URL(req.url ?? "/", "http://127.0.0.1");
+      let url: URL;
+      try {
+        // Only origin-form targets belong on this endpoint. In particular, //host must not be
+        // interpreted as an authority, and a malformed URL must never escape this event handler.
+        if (!req.url?.startsWith("/") || req.url.startsWith("//")) throw new Error("invalid request target");
+        url = new URL(req.url, "http://127.0.0.1");
+      } catch {
+        socket.destroy();
+        return;
+      }
       if (url.pathname !== "/ws") {
         socket.destroy();
         return;
@@ -255,6 +268,7 @@ export class ExtensionHub {
       if (!p) return;
       this.pending.delete(msg.id);
       clearTimeout(p.timer);
+      p.cleanup();
       if (msg.ok) p.resolve(msg.result);
       else {
         // Carry the extension's structured code (e.g. RESULT_TOO_LARGE) onto the Error so the server
@@ -273,6 +287,7 @@ export class ExtensionHub {
         if (p.socket !== ws) continue;
         this.pending.delete(id);
         clearTimeout(p.timer);
+        p.cleanup();
         p.reject(new Error("Browser extension disconnected before responding; it usually reconnects within seconds - retry in 2-3 seconds"));
       }
       // Only tear down capture/session sinks when the CURRENT (live) socket closes. If a stale
@@ -340,32 +355,49 @@ export class ExtensionHub {
 
   // True if some active capture is already writing this exact path (reject a second one).
   captureSinkPathInUse(path: string): boolean {
-    for (const s of this.captureSinks.values()) if (s.path === path) return true;
-    return false;
+    return CaptureSink.pathInUse(path);
+  }
+
+  private observeSink(sink: CaptureSink): void {
+    sink.onError((error) => {
+      this.persistenceErrors.push({ path: sink.path, error: error.message });
+      if (this.persistenceErrors.length > 100) this.persistenceErrors.shift();
+    });
+  }
+
+  private retireSink(sink: CaptureSink): void {
+    sink.close();
+    const draining = sink.drain().catch(() => { /* failure is logged and exposed by observeSink */ });
+    this.retiringSinks.add(draining);
+    void draining.finally(() => this.retiringSinks.delete(draining));
   }
 
   // Register a sink (already opened by the tool so a bad path fails synchronously) for a tab.
   // Replaces/closes any prior sink on that tab.
   registerCaptureSink(tabId: number, sink: CaptureSink): void {
-    this.captureSinks.get(tabId)?.close();
+    const previous = this.captureSinks.get(tabId);
+    if (previous) this.retireSink(previous);
+    this.observeSink(sink);
     this.captureSinks.set(tabId, sink);
   }
 
-  closeCaptureSink(tabId: number): number | undefined {
+  async closeCaptureSink(tabId: number): Promise<number | undefined> {
     const s = this.captureSinks.get(tabId);
     if (!s) return undefined;
     s.close();
     this.captureSinks.delete(tabId);
+    await s.drain();
     return s.written;
   }
 
   // ---- session-recording sinks (rrweb events) ----
   sessionSinkPathInUse(path: string): boolean {
-    for (const s of this.sessionSinks.values()) if (s.path === path) return true;
-    return false;
+    return CaptureSink.pathInUse(path);
   }
   registerSessionSink(tabId: number, sink: CaptureSink, recordingId?: string): void {
-    this.sessionSinks.get(tabId)?.close();
+    const previous = this.sessionSinks.get(tabId);
+    if (previous) this.retireSink(previous);
+    this.observeSink(sink);
     this.sessionSinks.set(tabId, sink);
     if (recordingId) this.recordingIds.set(tabId, recordingId);
     this.recordingBatches.set(tabId, new Set());
@@ -379,17 +411,18 @@ export class ExtensionHub {
   releaseSessionStart(tabId: number): void {
     this.recordingStarts.delete(tabId);
   }
-  closeSessionSink(tabId: number): number | undefined {
+  async closeSessionSink(tabId: number): Promise<number | undefined> {
     const s = this.sessionSinks.get(tabId);
     if (!s) return undefined;
     s.close();
     this.sessionSinks.delete(tabId);
+    await s.drain();
     return s.written;
   }
   // {tabId, path, written} for each active session recording (for session_record_status).
-  sessionSinkList(): { tabId: number; path: string; written: number }[] {
+  sessionSinkList(): { tabId: number; path: string; written: number; queued: number; error?: string }[] {
     const held = this.sinksHeld;
-    return [...this.sessionSinks.entries()].map(([tabId, s]) => ({ tabId, path: s.path, written: s.written, ...(held ? { awaitingReconnect: true } : {}) }));
+    return [...this.sessionSinks.entries()].map(([tabId, s]) => ({ tabId, path: s.path, written: s.written, queued: s.queued, error: s.error, ...(held ? { awaitingReconnect: true } : {}) }));
   }
   // Events-file path bookkeeping for a recording, on the hub so start/stop work across MCP sessions.
   setRecordingPath(tabId: number, path: string): void {
@@ -415,6 +448,8 @@ export class ExtensionHub {
       ...[...this.captureSinks.values()].map((s) => s.drain()),
       ...[...this.sessionSinks.values()].map((s) => s.drain()),
       ...(this.recordSink ? [this.recordSink.drain()] : []),
+      ...[...this.closedSessionSinks.values()].map((s) => s.drain()),
+      ...this.retiringSinks,
     ];
     await Promise.all(pending);
   }
@@ -455,7 +490,7 @@ export class ExtensionHub {
   private finalizeCaptureSink(tabId: number): void {
     const sink = this.captureSinks.get(tabId);
     if (!sink) return;
-    sink.close();
+    this.retireSink(sink);
     this.captureSinks.delete(tabId);
   }
 
@@ -510,6 +545,8 @@ export class ExtensionHub {
           this.sessionDoneWaiters.delete(tabId);
           w();
         }
+      } else {
+        this.retireSink(sink);
       }
     }
   }
@@ -551,17 +588,19 @@ export class ExtensionHub {
   // ---- record mode: append every hub.call to a JSONL draft (seed for a playbook) ----
   // The draft is a raw tool-call log; the agent distills it into a durable playbook (ephemeral
   // refs/requestIds must become role/text locators, and any secret-bearing params must be stripped).
-  startRecording(savePath: string): { saved: string } {
-    this.recordSink?.close(); // replace any prior recording
+  async startRecording(savePath: string): Promise<{ saved: string }> {
+    if (this.recordSink) await this.stopRecording();
     this.recordSink = new CaptureSink(savePath); // opens (truncating) now; a bad path throws here
+    this.observeSink(this.recordSink);
     return { saved: savePath };
   }
-  stopRecording(): { saved: string; count: number } | null {
+  async stopRecording(): Promise<{ saved: string; count: number } | null> {
     if (!this.recordSink) return null;
-    const out = { saved: this.recordSink.path, count: this.recordSink.written };
-    this.recordSink.close();
+    const sink = this.recordSink;
     this.recordSink = null;
-    return out;
+    sink.close();
+    await sink.drain();
+    return { saved: sink.path, count: sink.written };
   }
   get recording(): boolean {
     return this.recordSink !== null;
@@ -569,17 +608,21 @@ export class ExtensionHub {
 
   // async so pre-send failures (not-connected guard, socket.send throw) reject the returned Promise
   // instead of throwing synchronously - honoring the Promise<any> contract for every .then/.catch caller.
-  async call(method: string, params: Record<string, unknown> = {}, timeoutMs = CALL_TIMEOUT_MS): Promise<any> {
-    if (!(await this.waitConnected(this.reconnectGraceMs))) {
+  async call(method: string, params: Record<string, unknown> = {}, timeoutMs = CALL_TIMEOUT_MS, signal = requestSignal()): Promise<any> {
+    throwIfCancelled(signal);
+    if (!(await this.waitConnected(this.reconnectGraceMs, signal))) {
       throw new Error(NOT_CONNECTED_MESSAGE);
     }
+    throwIfCancelled(signal);
     const id = randomUUID();
     const socket = this.ws!;
-    socket.send(JSON.stringify({ id, method, params }));
-    this.recordSink?.append([{ ts: Date.now(), method, params }]);
     return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => {
+      const cleanup = () => signal?.removeEventListener("abort", onAbort);
+      const cancel = (error: Error) => {
+        if (!this.pending.has(id)) return;
         this.pending.delete(id);
+        clearTimeout(timer);
+        cleanup();
         // Tell the extension to stop working on it: its retry/poll loops check for cancellation, and
         // a reply it still produces is dropped instead of being sent or queued.
         if (socket.readyState === WebSocket.OPEN) {
@@ -589,27 +632,43 @@ export class ExtensionHub {
             /* socket going away - nothing to cancel on */
           }
         }
-        reject(new Error(explainTimeout(method, timeoutMs)));
-      }, timeoutMs);
-      this.pending.set(id, { resolve, reject, timer, socket });
+        reject(error);
+      };
+      const onAbort = () => cancel(cancellationError());
+      const timer = setTimeout(() => cancel(new Error(explainTimeout(method, timeoutMs))), timeoutMs);
+      this.pending.set(id, { resolve, reject, timer, socket, cleanup });
+      signal?.addEventListener("abort", onAbort, { once: true });
+      if (signal?.aborted) { onAbort(); return; }
+      try {
+        socket.send(JSON.stringify({ id, method, params }));
+        this.recordSink?.append([{ ts: Date.now(), method, params }]);
+      } catch (e) {
+        this.pending.delete(id);
+        clearTimeout(timer);
+        cleanup();
+        reject(e);
+      }
     });
   }
 
   /** Resolve true once the extension socket is OPEN, waiting up to `ms` for a reconnect. */
-  private waitConnected(ms: number): Promise<boolean> {
+  private waitConnected(ms: number, signal?: AbortSignal): Promise<boolean> {
     if (this.connected) return Promise.resolve(true);
     if (ms <= 0) return Promise.resolve(false);
-    return new Promise((resolve) => {
+    return new Promise((resolve, reject) => {
+      const cleanup = () => { clearTimeout(timer); off(); signal?.removeEventListener("abort", onAbort); };
+      const onAbort = () => { cleanup(); reject(cancellationError()); };
       const off = this.onConnectionChange((c) => {
         if (!c || !this.connected) return;
-        clearTimeout(timer);
-        off();
+        cleanup();
         resolve(true);
       });
       const timer = setTimeout(() => {
-        off();
+        cleanup();
         resolve(this.connected);
       }, ms);
+      signal?.addEventListener("abort", onAbort, { once: true });
+      if (signal?.aborted) onAbort();
     });
   }
 }

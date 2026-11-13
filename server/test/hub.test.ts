@@ -5,8 +5,10 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createServer, type Server } from "http";
 import type { AddressInfo } from "net";
+import { connect } from "net";
 import { WebSocket } from "ws";
 import { ExtensionHub } from "../src/hub.js";
+import { withRequestSignal } from "../src/request-context.js";
 
 const TOKEN = "test-token";
 
@@ -41,6 +43,63 @@ test("call fails with NO_EXTENSION after the grace when nothing connects", async
   await assert.rejects(hub.call("tabs_list"), /not connected/);
   assert.ok(Date.now() - t0 >= 90, "waited for the reconnect grace");
   await stop(server);
+});
+
+test("malformed unauthenticated upgrade targets cannot crash or replace the hub", async () => {
+  const { hub, server, url } = await startHub(0);
+  const ext = await connectExt(url, (m, ws) => { if (m.method) ws.send(JSON.stringify({ id: m.id, ok: true, result: "alive" })); });
+  try {
+    for (const target of ["//[", "//other/ws", "http://[", "/%", "/wrong"]) {
+      await new Promise<void>((resolve, reject) => {
+        const socket = connect((server.address() as AddressInfo).port, "127.0.0.1", () => {
+          socket.write(`GET ${target} HTTP/1.1\r\nHost: localhost\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nOrigin: https://untrusted.test\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n`);
+        });
+        socket.setTimeout(2000, () => { socket.destroy(); reject(new Error("bad socket was not closed")); });
+        socket.on("error", reject);
+        socket.once("close", () => resolve());
+      });
+      assert.equal(hub.connected, true);
+      assert.equal(await hub.call("tabs_list"), "alive");
+    }
+  } finally { await stop(server, ext); }
+});
+
+test("request abort cancels only its hub call and drops late replies", async () => {
+  const { hub, server, url } = await startHub(0);
+  let slowId = "";
+  let entered!: () => void, cancelled!: () => void;
+  const started = new Promise<void>((r) => { entered = r; });
+  const sawCancel = new Promise<void>((r) => { cancelled = r; });
+  const ext = await connectExt(url, (msg, ws) => {
+    if (msg.method === "slow") { slowId = msg.id; entered(); }
+    else if (msg.method) ws.send(JSON.stringify({ id: msg.id, ok: true, result: "unaffected" }));
+    if (msg.type === "cancel") { assert.equal(msg.id, slowId); cancelled(); }
+  });
+  const abort = new AbortController();
+  try {
+    const call = withRequestSignal(abort.signal, () => hub.call("slow", {}, 5000));
+    const rejected = assert.rejects(call, (e: any) => e.code === "CANCELLED");
+    await started;
+    const other = hub.call("fast");
+    abort.abort();
+    await rejected;
+    await sawCancel;
+    assert.equal(await other, "unaffected");
+    ext.send(JSON.stringify({ id: slowId, ok: true, result: "late" }));
+    assert.equal(await hub.call("again"), "unaffected");
+    assert.equal((hub as any).pending.size, 0);
+  } finally { await stop(server, ext); }
+});
+
+test("abort during reconnect grace rejects promptly and removes its listener", async () => {
+  const { hub, server } = await startHub(10000);
+  const abort = new AbortController();
+  try {
+    const call = hub.call("tabs_list", {}, 30000, abort.signal);
+    abort.abort();
+    await assert.rejects(call, (e: any) => e.code === "CANCELLED");
+    assert.equal((hub as any).connWatchers.size, 0);
+  } finally { await stop(server); }
 });
 
 test("call waits for an extension that reconnects within the grace", async () => {

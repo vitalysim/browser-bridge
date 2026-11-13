@@ -90,7 +90,7 @@ test("capture (watch-net) sinks are held and re-adopted too", async () => {
     await t.drop(a);
     const b = await t.connect();
     await t.send(b, { type: "capture", tabId: 9, entries: [{ kind: "net", url: "b" }] });
-    assert.equal(t.hub.closeCaptureSink(9), 2, "both rows reached the same, still-open sink");
+    assert.equal(await t.hub.closeCaptureSink(9), 2, "both rows reached the same, still-open sink");
   } finally {
     await t.cleanup();
   }
@@ -108,7 +108,7 @@ test("sinks are finalized when the extension does not come back within the grace
     await sleep(300);
     assert.equal(t.hub.sinksHeld, false);
     assert.equal(t.hub.sessionSinkList().length, 0, "session sink finalized after the grace");
-    assert.equal(t.hub.closeCaptureSink(9), undefined, "capture sink finalized after the grace");
+    assert.equal(await t.hub.closeCaptureSink(9), undefined, "capture sink finalized after the grace");
     // A later stop still finds the finalized (drained) recording.
     await t.hub.settleSessionSink(5, 100);
     assert.equal((await parseSessionEventsStream(path)).length, 1);
@@ -127,7 +127,7 @@ test("a hello that lists its live recordings re-adopts only those", async () => 
     await t.drop(a);
     await t.connect({ recordings: [6], captures: [] });
     assert.deepEqual(t.hub.sessionSinkList().map((s) => s.tabId), [6]);
-    assert.equal(t.hub.closeCaptureSink(9), undefined);
+    assert.equal(await t.hub.closeCaptureSink(9), undefined);
   } finally {
     await t.cleanup();
   }
@@ -163,10 +163,10 @@ test("a persisted capture the extension no longer lists is finalized and its sav
     await t.connect({ recordings: [], captures: [] });
     assert.equal(t.hub.sinksHeld, false);
     assert.equal(t.hub.captureSinkPathInUse(path), false, "a dead capture must not keep its path locked");
-    assert.equal(t.hub.closeCaptureSink(9), undefined, "the dead capture's sink was finalized");
+    assert.equal(await t.hub.closeCaptureSink(9), undefined, "the dead capture's sink was finalized");
     t.hub.registerCaptureSink(10, new CaptureSink(path)); // net_capture_start with the same savePath works again
     assert.equal(t.hub.captureSinkPathInUse(path), true);
-    t.hub.closeCaptureSink(10);
+    await t.hub.closeCaptureSink(10);
   } finally {
     await t.cleanup();
   }

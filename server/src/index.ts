@@ -370,7 +370,10 @@ for (const sig of ["SIGINT", "SIGTERM"] as const) {
         /* best-effort */
       }
     }
-    void Promise.race([hub.drainSinks(), new Promise((r) => setTimeout(r, 2_000))]).then(() => process.exit(0));
+    void Promise.race([hub.drainSinks(), new Promise((r) => setTimeout(r, 2_000))]).then(
+      () => process.exit(0),
+      (error) => { log(`[shutdown] ${String(error)}`); process.exit(1); }
+    );
   });
 }
 

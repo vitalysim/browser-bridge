@@ -790,6 +790,8 @@ export interface AppendSink {
   path: string;
   append(rows: any[]): void;
   close(): void;
+  drain?(): Promise<void>;
+  readonly error?: string;
 }
 
 export interface WatchOpts {
@@ -923,6 +925,9 @@ export class WatchSession {
   }
   get digestPath(): string | null {
     return this.sink?.path ?? null;
+  }
+  async drainSink(): Promise<void> {
+    await this.sink?.drain?.();
   }
   get isStopped(): boolean {
     return this.stopped;
@@ -1227,6 +1232,7 @@ export class WatchSession {
 
   health(extensionConnected: boolean, now: number): WatchHealth {
     const warnings: string[] = [];
+    if (this.sink?.error) warnings.push(this.sink.error);
     if (!extensionConnected) warnings.push("extension disconnected - no events are being captured");
     if (this.browserLost)
       warnings.push("the extension no longer has this watch (it was reloaded or updated) - nothing is being captured; call watch_start again");

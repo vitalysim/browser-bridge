@@ -539,7 +539,7 @@ export class Harness {
   }
 
   /** Call an MCP tool with a hard per-call timeout. A timeout throws CallTimeoutError unless allowTimeout. */
-  async call(name: string, args: any = {}, opts: { timeoutMs?: number; allowTimeout?: boolean } = {}): Promise<CallResult> {
+  async call(name: string, args: any = {}, opts: { timeoutMs?: number; allowTimeout?: boolean; signal?: AbortSignal } = {}): Promise<CallResult> {
     if (!this.client) throw new Error("harness not set up");
     const timeoutMs = opts.timeoutMs ?? DEFAULT_CALL_TIMEOUT_MS;
     const t0 = Date.now();
@@ -551,7 +551,7 @@ export class Harness {
       // keep the test process alive for minutes after teardown.
       let wedge: ReturnType<typeof setTimeout> | undefined;
       const res: any = await Promise.race([
-        this.client.callTool({ name, arguments: args }, undefined, { timeout: timeoutMs }),
+        this.client.callTool({ name, arguments: args }, undefined, { timeout: timeoutMs, signal: opts.signal }),
         new Promise((_, reject) => {
           wedge = setTimeout(() => reject(Object.assign(new Error("transport wedged"), { code: -32001 })), timeoutMs + 2_000);
           wedge.unref?.();
@@ -566,6 +566,7 @@ export class Harness {
       }
       return { ...base, ms: Date.now() - t0, isError: !!res.isError, text, json, content: res.content ?? [] };
     } catch (e: any) {
+      if (opts.signal?.aborted) throw e;
       const ms = Date.now() - t0;
       const timedOut = e?.code === -32001 || /timed? ?out/i.test(String(e?.message));
       if (!timedOut) throw e;

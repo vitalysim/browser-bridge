@@ -21,13 +21,20 @@ session_record_stop({ savePath, title?, autoplay? })   → { saved, htmlBytes, e
   **waits (bounded, up to 3s) for the recorder's final streamed batch and drains it to disk** before reading, so
   the tail of the interaction is never dropped from the replay; the events file is parsed as a **line stream**, so a
   canvas-heavy or very long recording (hundreds of MB) doesn't have to be slurped into memory whole.
-- **`session_record_status`** lists active recordings (tab, file, events so far).
+- **`session_record_status`** lists active recordings: tab, file, `queued` events accepted and `written`
+  events successfully written and synced to disk. An `error` reports failed persistence; stop also fails
+  explicitly instead of assembling an apparently successful partial replay. `bridge_status.persistenceErrors`
+  retains recent storage errors, including network captures and playbook drafts.
 
 A second start on an already-recording tab is rejected without replacing its recorder or touching another output file.
 Startup registers the disk sink before injection. Navigation flushes queued clicks and mutations; batches are
 acknowledged and deduplicated by document and sequence number. Stop times out individual unresponsive frames and
 returns `warnings` while preserving the usable events. A stream without a base Meta/full snapshot is rejected;
 the raw JSONL remains available.
+
+An output file can have only one active disk sink across network captures, recordings, watch digests and
+playbook drafts. Concurrent starts targeting the same file, including relative paths and symlink aliases,
+are rejected before truncation. Ownership is released after pending writes and file close complete.
 
 Start options: `allFrames:true` also records **cross-origin iframes** (best-effort: injected per-frame with a per-frame
 timeout, so one wedged ad/embed frame can't stall the start); `maskInputs:true` redacts form values; `recordCanvas:true`

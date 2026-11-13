@@ -29,10 +29,10 @@ export function fakeBridge(
     },
   };
   registerTools(server as any, hub as any, "0.0.0-test", opts);
-  const invoke = async (name: string, args: any = {}) => {
+  const invoke = async (name: string, args: any = {}, extra: any = {}) => {
     const t = tools.get(name);
     if (!t) throw new Error(`tool '${name}' not registered`);
-    return t.cb(args, {});
+    return t.cb(args, extra);
   };
   return { tools, calls, invoke };
 }

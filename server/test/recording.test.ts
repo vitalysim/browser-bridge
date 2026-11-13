@@ -101,7 +101,7 @@ test("recording batches are deduplicated and late batches from a replaced record
     (t.hub as any).onCapture(message);
     (t.hub as any).onCapture(message); // final pagehide resend, or ACK lost during worker restart
     (t.hub as any).onCapture({ ...message, seq: 2, recordingId: "previous-recording" });
-    t.hub.closeSessionSink(7);
+    await t.hub.closeSessionSink(7);
     await sink.drain();
     assert.deepEqual(await parseSessionEventsStream(path), base);
   } finally { await t.cleanup(); }

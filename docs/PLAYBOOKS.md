@@ -167,7 +167,7 @@ There are no DOM elements to re-derive from, so:
 | Phase | DOM mode | Canvas mode |
 |---|---|---|
 | Perceive | `snapshot` (+ `get_page_text`) | `screenshot` (read `dpr`, `cssWidth/Height`, `visibilityState`, `warning`) |
-| Resolve | role + name → ref/selector | vision: locate the region; `inputCoord = screenshotPixel / dpr` |
+| Resolve | role + name → ref/selector | vision: locate the region; `inputCoord = screenshotPixel / dpr + viewportOffset` (per axis) |
 | Verify | candidate role/label matches intent | the expected control is visibly present at that spot |
 | Act | `click/fill/type/hover/scroll` | `input` (`activate:true` so a throttled tab foregrounds and you can observe) |
 | Checkpoint | element/URL/text predicate | a fresh `screenshot` shows the expected pixels changed |
