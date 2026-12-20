@@ -1,18 +1,33 @@
-# Browser Bridge
+<h1 align="center">
+  <img src="docs/banner.svg" width="100%" alt="Browser Bridge — Give your agent a tab. Keep working in yours.">
+</h1>
 
-Browser Bridge lets Codex, Claude Code, and other Model Context Protocol (MCP) clients work in the Chrome, Chromium, or Edge profile you already use.
+<p align="center">
+  <a href="#installation"><strong>Get started</strong></a> ·
+  <a href="#sharing-a-browser">Browser controls</a> ·
+  <a href="#tool-reference">Tool reference</a> ·
+  <a href="https://github.com/vitalysim/browser-bridge/releases/latest">Latest release</a>
+</p>
 
-Sign in and open a page, then tell the agent which tab to use.
+Browser Bridge connects **Codex**, **Claude Code**, and other MCP clients to the browser you already use. Sign in yourself, open the page, and tell your agent what to do.
 
-> I’m signed in on the Expenses tab. Add the train fare from the attached receipt. Leave the report as a draft for me to review.
+> I’m signed in on the Expenses tab. Add the train fare from the receipt and save it as a draft. I’ll review it before submitting.
 
-The agent can work on the open form without reloading it, even after you switch tabs. By default, typing in the form pauses the agent there.
+<p align="center">
+  <a href="docs/RECORDING.md"><img src="docs/expense-replay.png" width="860" alt="Browser Bridge replay of a sample expense report with the £38.50 Oxford to London rail fare entered and saved as a draft"></a>
+  <br>
+  <sub>Session replay of a sample expense report. The agent filled in the fare and saved the draft.</sub>
+</p>
 
-[Installation](#installation) · [Sharing a browser](#sharing-a-browser) · [Tool reference](#tool-reference) · [Troubleshooting](#troubleshooting) · [Releases](https://github.com/vitalysim/browser-bridge/releases)
+**Hand off an open tab.** The agent can pick up where you left off, including unsaved form entries. Switch tabs to carry on with your work. Click or type in the monitored page to take over.
+
+**Show the agent how you work.** With [watch mode](docs/WATCH.md), the agent can follow the steps you take and help turn a recurring task into a [playbook](docs/PLAYBOOKS.md).
+
+**Share what happened.** [Record a session](docs/RECORDING.md) and send a teammate a self-contained HTML replay or an MP4. Video export requires FFmpeg.
 
 ## Installation
 
-You’ll need Node.js 20 or later, npm, a Chromium-based browser, and an MCP client that supports Streamable HTTP. The commands below use a POSIX shell.
+Use Chrome, Chromium, or Edge with a Model Context Protocol (MCP) client that supports Streamable HTTP. The local server requires Node.js 20 or later and npm. The commands below use a POSIX shell.
 
 ### 1. Build the server and extension
 
@@ -82,7 +97,23 @@ Start a new client session and ask the agent to call `bridge_status`. Check that
 
 ## Sharing a browser
 
-Choose **Default for new tasks** in the extension popup. An agent can also select a mode for an individual task.
+<img align="right" src="docs/extension-popup.png" width="30%" alt="Browser Bridge popup showing a paused Expenses tab, Resume and Show buttons, and background preferences">
+
+### Take over a tab
+
+Open the extension popup to see which tabs the agent is using. **Show** brings a tab forward so you can watch without interrupting the task.
+
+By default, clicking, typing, or scrolling in a monitored page pauses work on that tab. Select **Resume** next to its title when you’re ready to hand it back.
+
+Use **Pause agent** to stop work across all tabs. **Resume agent** leaves individually paused tabs alone.
+
+The popup also lets you approve or decline requests to replace the clipboard, download a file, or bring a tab forward for input.
+
+<br clear="right">
+
+### Choose where new pages open
+
+Set **Default for new tasks** in the popup. The agent can also request a mode for an individual task.
 
 | Mode | Where new pages open | When to use it |
 | --- | --- | --- |
@@ -90,11 +121,21 @@ Choose **Default for new tasks** in the extension popup. An agent can also selec
 | Shared | An inactive tab in the current window | You want the page nearby. Links that open another tab can still take focus. |
 | Foreground (default) | A normal browser tab | You want to follow each step. Unbound calls can use the active tab. |
 
-**For an existing page**, the agent should use `tabs_list` to identify it, then call `browser_task` with `action: "bind"` and the matching `tabId`. If two tabs match, ask the agent to confirm which one to use. A bound task keeps its target when you switch tabs. If the tab closes, the task stops.
+### How agents target tabs
 
-**For new work**, the agent can call `browser_task` with `action: "start"` before `tab_new`. This opts into background work even with the foreground default. New agent tabs are muted by default. Releasing a task leaves its tabs open.
+Use `tabs_list` to find an existing page. If several tabs match, confirm the right one with the user. This example updates the fare on tab `42` and leaves the form open for review.
 
-**To take over**, click, type, or scroll in a monitored page. Select **Resume** beside its title when you’re finished. **Pause agent** stops work across tabs. **Resume agent** leaves individually paused tabs alone.
+```js
+browser_task({ action: "bind", tabId: 42 })
+snapshot({})
+fill({ selector: "#amount", value: "38.50" })
+snapshot({})
+browser_task({ action: "release" })
+```
+
+The task stays on tab 42 when you switch tabs. Closing the tab stops the task. Releasing it leaves the page open.
+
+For new work, call `browser_task({ action: "start" })` before `tab_new` to request a separate background window. New agent tabs are muted by default.
 
 Takeover detection depends on events the extension can observe. An action already sent to the page may have completed. Check the result before retrying a submission. Browser prompts, debugger banners, and site popups can still interrupt you.
 
@@ -126,15 +167,6 @@ The [tool registry](server/src/toolsets.ts) lists every tool by group. Your MCP 
 | Capture a page | `screenshot`, `save_page` | Full-page, scaled, and element screenshots use Chrome’s debugger. |
 | Run a sequence | `browser_batch` | Steps run in order. A takeover or lost target stops the batch even with `continueOnError`. |
 | Check the connection | `bridge_status`, `debugger_status` | Check the loaded extension build and any active debugger sessions. |
-
-</details>
-
-<details>
-<summary>Session replay preview</summary>
-
-Recordings play in a self-contained HTML file. MP4 export requires `ffmpeg` on the server’s `PATH`.
-
-![Browser Bridge HTML replay showing canvas recordings and playback controls](docs/replay.png)
 
 </details>
 

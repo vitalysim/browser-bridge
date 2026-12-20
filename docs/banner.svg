@@ -44,8 +44,8 @@
   <text x="76" y="188" font-family="ui-sans-serif, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="82" font-weight="800" letter-spacing="-2" fill="url(#wm)">Browser Bridge</text>
 
   <!-- tagline -->
-  <text x="80" y="236" font-family="ui-sans-serif, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="25" font-weight="400" fill="#a8a8b2">Drive your real, logged-in Chrome from an AI agent.</text>
+  <text x="80" y="236" font-family="ui-sans-serif, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="25" font-weight="400" fill="#a8a8b2">Give your agent a tab. Keep working in yours.</text>
 
   <!-- connective line -->
-  <text x="80" y="280" font-family="ui-monospace, 'SF Mono', 'JetBrains Mono', Menlo, Consolas, monospace" font-size="17" letter-spacing="0.3" fill="#6b6b75">Claude Code · Codex &#160;&#8596;&#160; your real browser &#160;·&#160; 63 tools</text>
+  <text x="80" y="280" font-family="ui-monospace, 'SF Mono', 'JetBrains Mono', Menlo, Consolas, monospace" font-size="17" letter-spacing="0.3" fill="#6b6b75">Codex · Claude Code &#160;&#8596;&#160; Chrome · Chromium · Edge</text>
 </svg>
