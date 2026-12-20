@@ -8,6 +8,7 @@ import { fileURLToPath } from "url";
 import { spawn } from "child_process";
 import { randomUUID } from "crypto";
 import { CALL_TIMEOUT_MS, type ExtensionHub } from "./hub.js";
+import { reserveOutput } from "./output-path.js";
 import { CaptureSink } from "./capture-sink.js";
 import { inlineAssets } from "./rrweb-inline.js";
 import { classifyError, resultObject, stepFailure, truncateForText } from "./result.js";
@@ -19,7 +20,7 @@ import { renderAxSnapshot, type AxSnapshot } from "./ax.js";
 import { registerEmulateTools } from "./emulate.js";
 import { downloadVerdict, DEFAULT_STALL_MS } from "./download-watch.js";
 import { inputHubTimeout, SCREENSHOT_HUB_TIMEOUT_MS } from "./timeouts.js";
-import { requestSignal, throwIfCancelled, withRequestSignal } from "./request-context.js";
+import { currentTask, withTask, type BrowserTarget, requestSignal, throwIfCancelled, withRequestSignal } from "./request-context.js";
 import {
   DEFAULT_INCLUDE,
   defaultWatchOpts,
@@ -32,8 +33,7 @@ import {
 
 const MAX_TEXT_CHARS = 60_000;
 
-// watch_read budgets itself well under MAX_TEXT_CHARS and stops at an action boundary. textResult
-// truncates with a blind slice and returns no cursor, which would corrupt a paging stream.
+// First bound the ring scan cheaply. fitWatchPage checks the exact final encoding.
 const WATCH_CHAR_BUDGET = 40_000;
 // After the first matching action, wait this long for the rest of the burst so a flurry of activity
 // returns as one batch instead of one action per round trip.
@@ -161,6 +161,11 @@ const BATCHABLE_TOOLS = new Set([
   "watch_detail",
 ]);
 
+// The check and synchronous filesystem operation must stay in the same event-loop turn.
+function checkOutput(path: string): void {
+  if (CaptureSink.pathInUse(path)) throw new Error(`another active capture is already writing ${path}`);
+}
+
 // Expand a leading ~/ to the home dir (Node fs doesn't do it). For playbook/record paths.
 const expandHome = (p: string) => (p.startsWith("~/") ? join(homedir(), p.slice(2)) : p);
 
@@ -200,30 +205,57 @@ const multiTab = (actions: Action[]) => new Set(actions.map((a) => a.tabId)).siz
  */
 export async function startWatchNetCapture(hub: ExtensionHub, session: WatchSession, tabId: number): Promise<string | null> {
   const cfg = session.netCapture;
-  if (!cfg || session.netTabs.has(tabId)) return null;
-  session.netTabs.add(tabId); // claim it first: a burst of events must not race two attaches
+  if (!cfg || session.netSinks.has(tabId)) return null;
   const path = `${cfg.basePath}.net.${tabId}.jsonl`;
-  let sink: CaptureSink | undefined;
-  try {
+  const attach = async () => {
     mkdirSync(dirname(path), { recursive: true });
-    sink = new CaptureSink(path);
-    const r = await hub.call("net_capture_start", {
-      tabId,
-      persist: true,
-      persistBodies: cfg.bodies,
-      maxEntries: cfg.maxEntries,
-      // A watch timeline is about the human's browsing, so other extensions' traffic is pure noise.
-      excludeExtensionTraffic: true,
-    });
-    if (r?.tabId == null) throw new Error("extension did not return the captured tabId");
-    hub.registerCaptureSink(r.tabId, sink);
+    const sink = new CaptureSink(path);
+    try {
+      const r = await hub.call("net_capture_start", {
+        tabId, persist: true, persistBodies: cfg.bodies, maxEntries: cfg.maxEntries,
+        excludeExtensionTraffic: true,
+      });
+      if (r?.tabId !== tabId) throw new Error("extension did not return the captured tabId");
+      hub.registerCaptureSink(tabId, sink);
+      return sink;
+    } catch (error) {
+      sink.close();
+      await sink.drain();
+      throw error;
+    }
+  };
+  const pending = attach();
+  session.netSinks.set(tabId, pending);
+  try {
+    await pending;
     return path;
-  } catch (e) {
-    session.netTabs.delete(tabId);
-    sink?.close();
-    await sink?.drain();
-    throw e;
+  } catch (error) {
+    session.netSinks.delete(tabId);
+    throw error;
   }
+}
+
+// Shared by normal stop and failed startup. Stop accepting new followed tabs before awaiting
+// pending attaches. A streamed done may have already removed the sink from the hub.
+async function finishWatch(hub: ExtensionHub, session: WatchSession): Promise<void> {
+  session.netCapture = null;
+  const errors: unknown[] = [];
+  for (const [tabId, pending] of session.netSinks) {
+    try {
+      const sink = await pending;
+      if (hub.activeCaptureSink(tabId) === sink) {
+        await hub.call("debugger_detach", { tabId }).catch(() => {});
+        if (hub.activeCaptureSink(tabId) === sink) await hub.closeCaptureSink(tabId);
+      }
+      await sink.drain?.();
+    } catch (error) {
+      errors.push(error);
+    }
+  }
+  session.stop(Date.now());
+  watchRegistry.remove(session.watchId);
+  await session.drainSink().catch((error) => { errors.push(error); });
+  if (errors.length) throw errors[0];
 }
 
 /**
@@ -236,7 +268,7 @@ export async function startWatchNetCapture(hub: ExtensionHub, session: WatchSess
 export function findWatchNetRow(session: WatchSession, requestId: string): any | null {
   const cfg = session.netCapture;
   if (!cfg) return null;
-  for (const tabId of session.netTabs) {
+  for (const tabId of session.netSinks.keys()) {
     const path = `${cfg.basePath}.net.${tabId}.jsonl`;
     if (!existsSync(path)) continue;
     let text: string;
@@ -290,19 +322,38 @@ function textResult(value: unknown, hint?: string) {
   return { content: [{ type: "text" as const, text }] };
 }
 
+// Page before textResult can trim the payload. Rebuild metadata for each candidate so
+// escaped JSON, rendered text and the cursor all describe exactly the actions delivered.
+function fitWatchPage(actions: Action[], render: (page: Action[]) => string) {
+  let text = render(actions);
+  if (text.length <= MAX_TEXT_CHARS) return textResult(text);
+  let lo = 0, hi = actions.length - 1;
+  while (lo < hi) {
+    const mid = Math.ceil((lo + hi) / 2);
+    const candidate = render(actions.slice(0, mid));
+    if (candidate.length <= MAX_TEXT_CHARS) {
+      lo = mid;
+      text = candidate;
+    } else hi = mid - 1;
+  }
+  if (!lo) throw new Error("Result too large for one watch action or its metadata. Narrow the filter or use the digest file.");
+  return textResult(text);
+}
+
 function errorResult(err: unknown) {
   // Keep the human-readable message, and prefix a stable machine code the agent can branch on.
   const message = err instanceof Error ? err.message : String(err);
   return {
     content: [{ type: "text" as const, text: `Error [${classifyError(err)}]: ${message}` }],
     isError: true,
+    _meta: { code: classifyError(err) },
   };
 }
 
 const tabIdParam = z
   .number()
   .optional()
-  .describe("Target tab id (from tabs_list). Defaults to the active tab.");
+  .describe("Target from tabs_list. Defaults to the bound task tab, or the active tab in legacy foreground mode.");
 
 const withSnapshotParam = z
   .boolean()
@@ -384,6 +435,17 @@ export function registerTools(server: McpServer, hub: ExtensionHub, version = "0
   // Every registered tool, so browser_batch can invoke the SAME handler the MCP layer would - no
   // duplicated dispatch logic to drift. The schema is kept because calling a handler directly
   // bypasses the SDK's own zod validation, so batch must re-validate each item itself.
+  const targets = new Map<string, BrowserTarget>();
+  if (server.server) {
+    const previous = server.server.onclose;
+    server.server.onclose = () => {
+      const keys = Array.from(targets.values()).filter(t => t.mode).map(t => t.key);
+      if (keys.length) void hub.call("release_tasks", { keys }, 3000).catch(() => {});
+      targets.clear();
+      previous?.();
+    };
+  }
+  const taskId = z.string().min(1).max(100).optional().describe("Optional task name for parallel work on this MCP client. Omit for the default task.");
   const registry = new Map<string, { schema: z.ZodRawShape; handler: (args: any, extra?: any) => Promise<any> }>();
 
   // Async request context carries the SDK's AbortSignal through every nested hub call.
@@ -415,17 +477,46 @@ export function registerTools(server: McpServer, hub: ExtensionHub, version = "0
     // Logged here (not at the MCP layer) so batched steps get their own line too.
     const wrapped = withCallLog(name, acting);
     registry.set(name, { schema: inputSchema, handler: wrapped });
-    server.registerTool(name, { description, inputSchema }, async (args: any, extra: any) => {
+    const scoped = "tabId" in inputSchema || ["browser_task", "browser_batch", "tab_new", "download_resource", "render_recording_video"].includes(name);
+    server.registerTool(name, { description, inputSchema: scoped ? { ...inputSchema, taskId } : inputSchema }, async (args: any, extra: any) => {
       try {
         return await withRequestSignal(extra?.signal, async () => {
           throwIfCancelled();
-          return wrapped(args, extra);
+          const { taskId: label = "", ...input } = args ?? {};
+          let target = targets.get(label);
+          if (label && name !== "browser_task" && !target?.mode) {
+            throw Object.assign(new Error("Start or bind this taskId with browser_task first."), { code: "TARGET_REQUIRED" });
+          }
+          if (!target) {
+            if (targets.size >= 128) throw new Error("Release an unused browser_task before starting another task.");
+            target = { key: randomUUID() };
+            if (name !== "browser_task" || input.action === "start" || input.action === "bind") targets.set(label, target);
+          }
+          const out = await withTask(target, name, () => wrapped(input, extra));
+          if (name === "browser_task" && input.action === "release" && !out.isError) targets.delete(label);
+          return out;
         });
       } catch (err) {
         return errorResult(err);
       }
     });
   };
+
+  tool(
+    "browser_task",
+    "Start background work before tab_new, or bind a user-provided logged-in tab in place by tabId from tabs_list. " +
+      "The task remembers its tab across calls and batches. Use status for child tabs and pauses. Release ends targeting without closing tabs. " +
+      "Use distinct taskId values for parallel jobs. Only the human can resume a paused tab.",
+    {
+      action: z.enum(["start", "bind", "status", "release"]),
+      tabId: z.number().int().positive().optional().describe("Required for bind. Existing tabs stay in their current window."),
+      mode: z.enum(["background", "shared"]).optional().describe("background uses a separate unfocused window for new tabs. shared opens inactive tabs."),
+    },
+    async ({ action, tabId, mode }) => {
+      if (action === "bind" && tabId == null) throw new Error("Provide the tabId from tabs_list to bind.");
+      return textResult(await hub.call("browser_task", { action, tabId, mode }));
+    }
+  );
 
   tool(
     "tabs_list",
@@ -441,7 +532,7 @@ export function registerTools(server: McpServer, hub: ExtensionHub, version = "0
 
   tool(
     "tab_new",
-    "Open a new browser tab. Returns the new tab's id once the page finishes loading (see waitUntil).",
+    "Open and target a new browser tab. In background mode the agent window stays unfocused. Returns the new tab's id once the page finishes loading (see waitUntil).",
     {
       url: z.string().describe("URL to open"),
       regularWindow: z.boolean().optional().describe("Open in a regular, non-incognito window regardless of which window is active"),
@@ -536,7 +627,7 @@ export function registerTools(server: McpServer, hub: ExtensionHub, version = "0
     "Click an element, identified by a ref from snapshot or a CSS selector. Auto-waits for the element to be " +
       "actionable (found + visible + enabled, default 5s). If the element is covered by an overlay it " +
       "auto-escalates to a real trusted CDP click (via:'trusted', shows the banner) unless autoTrusted:false / " +
-      "noEscalate:true. Set trusted:true to force the trusted path (also required for deep-snapshot refs). " +
+      "noEscalate:true. Background tasks default to no escalation. Set trusted:true to force the trusted path (also required for deep-snapshot refs). " +
       "Result reports via:'synthetic'|'trusted' plus {url, title, urlChanged, newTabId?}, or {notActionable, reason} on failure. " +
       "If the click may open an alert/confirm/prompt, pass onDialog so the click answers it itself (reported in dialogs[]); " +
       "otherwise the dialog stays open for the user and later calls on that tab fail until it is closed.",
@@ -808,6 +899,7 @@ export function registerTools(server: McpServer, hub: ExtensionHub, version = "0
       "writes the image to that absolute path and returns metadata instead of the (possibly large) inline image.",
     {
       tabId: tabIdParam,
+      allowDebugger: z.boolean().optional().describe("Allow a background CDP screenshot. Attaching the debugger can resize the human window."),
       fullPage: z.boolean().optional().describe("Capture the entire scrollable page (chrome.debugger)"),
       scale: z.number().optional().describe("Device scale factor, e.g. 2 for retina-crisp output"),
       format: z.enum(["png", "jpeg"]).optional().describe("Image format (default png)"),
@@ -815,21 +907,23 @@ export function registerTools(server: McpServer, hub: ExtensionHub, version = "0
       selector: z.string().optional().describe("Clip to this CSS element instead of the page/viewport"),
       savePath: z.string().optional().describe("Absolute path to write the image to (returns metadata, not the image)"),
     },
-    async ({ tabId, fullPage, scale, format, quality, selector, savePath }) => {
-      const r = await hub.call("screenshot", { tabId, fullPage, scale, format, quality, selector }, SCREENSHOT_HUB_TIMEOUT_MS);
+    async ({ tabId, fullPage, scale, format, quality, selector, savePath, allowDebugger }) => {
+      const r = await hub.call("screenshot", { tabId, fullPage, scale, format, quality, selector, allowDebugger }, SCREENSHOT_HUB_TIMEOUT_MS);
       const buf = Buffer.from(r.base64, "base64");
       const dims = imageDims(buf);
       const mimeType = r.format === "jpeg" ? ("image/jpeg" as const) : ("image/png" as const);
       // Viewport/visibility metadata: dpr maps screenshot device-pixels → CSS input coords
       // (inputCoord = screenshotPixel / dpr); visibilityState + warning flag a throttled/stale frame.
-      const view = { dpr: r.dpr, devicePixelRatio: r.devicePixelRatio, viewportOffset: r.viewportOffset, capture: r.capture, cssWidth: r.cssWidth, cssHeight: r.cssHeight, visibilityState: r.visibilityState, hidden: r.hidden, hasFocus: r.hasFocus };
+      const view = { wasHidden: r.wasHidden, focusEmulated: r.focusEmulated, dpr: r.dpr, devicePixelRatio: r.devicePixelRatio, viewportOffset: r.viewportOffset, capture: r.capture, cssWidth: r.cssWidth, cssHeight: r.cssHeight, visibilityState: r.visibilityState, hidden: r.hidden, hasFocus: r.hasFocus };
       if (savePath) {
+        checkOutput(savePath);
         writeFileSync(savePath, buf);
         return textResult({ path: savePath, bytes: buf.length, width: dims?.width, height: dims?.height, format: r.format, ...view, warning: r.warning });
       }
       const meta =
         `${dims?.width ?? "?"}×${dims?.height ?? "?"} ${r.format}, ${buf.length} bytes` +
         (r.dpr ? ` · dpr ${r.dpr} · css ${r.cssWidth}×${r.cssHeight} · ${r.visibilityState}` : "") +
+        (r.focusEmulated ? " · focus emulated for hidden capture" : "") +
         (r.viewportOffset ? ` · viewportOffset (${r.viewportOffset.x}, ${r.viewportOffset.y})` : "") +
         (r.warning ? `\n⚠ ${r.warning}` : "");
       return {
@@ -889,6 +983,7 @@ export function registerTools(server: McpServer, hub: ExtensionHub, version = "0
         throwIfCancelled();
         let outPath = status.filename;
         if (savePath && savePath !== status.filename) {
+          checkOutput(savePath);
           try {
             renameSync(status.filename, savePath);
           } catch (e) {
@@ -1375,6 +1470,7 @@ export function registerTools(server: McpServer, hub: ExtensionHub, version = "0
     async ({ savePath, tabId }) => {
       const r = await hub.call("save_page", { tabId }, 60_000);
       if (!r?.mhtml) throw new Error("Empty page snapshot");
+      checkOutput(savePath);
       writeFileSync(savePath, r.mhtml, "utf8");
       return textResult({ saved: savePath, bytes: Buffer.byteLength(r.mhtml), url: r.url, title: r.title });
     },
@@ -1484,6 +1580,7 @@ export function registerTools(server: McpServer, hub: ExtensionHub, version = "0
       const rows: any[] = cap?.requests || [];
       const { har, bodiesCapped } = buildHar(rows, { name: "browser-bridge", version }, new Date().toISOString(), { maxBodyBytes });
       const json = JSON.stringify(har, null, 2);
+      checkOutput(savePath);
       writeFileSync(savePath, json);
       return textResult({
         saved: savePath,
@@ -1553,6 +1650,7 @@ export function registerTools(server: McpServer, hub: ExtensionHub, version = "0
     async ({ savePath, markdown }) => {
       const p = expandHome(savePath);
       mkdirSync(dirname(p), { recursive: true });
+      checkOutput(p);
       writeFileSync(p, markdown, "utf8");
       return textResult({ saved: p, bytes: Buffer.byteLength(markdown) });
     }
@@ -1755,8 +1853,10 @@ export function registerTools(server: McpServer, hub: ExtensionHub, version = "0
       };
       let tabId: number | undefined;
       let encodeDir: string | undefined;
+      let releaseOutput: (() => void) | undefined;
       try {
         mkdirSync(dirname(out), { recursive: true });
+        releaseOutput = reserveOutput(out);
         encodeDir = mkdtempSync(join(dirname(out), ".bb-video-"));
         // Retain the temporary tab id if cancellation races creation, so finally can close it.
         const tab = await withRequestSignal(undefined, () => hub.call("tab_new", { url: "file://" + htmlPath, waitUntil: "domcontentloaded" }, 30_000));
@@ -1830,6 +1930,7 @@ export function registerTools(server: McpServer, hub: ExtensionHub, version = "0
         renameSync(encoded, out); // publish only a complete video; failed renders preserve prior output
         return textResult({ saved: out, frames: nframes, fps, scale, crf, width: Math.floor(Math.round(width * scale) / 2) * 2, height: Math.floor(Math.round(height * scale) / 2) * 2, durationMs: total });
       } finally {
+        releaseOutput?.();
         // Cleanup must outlive the cancelled request; otherwise its temporary browser tab leaks.
         if (tabId != null) await withRequestSignal(undefined, () => hub.call("tab_close", { tabIds: [tabId] }, 15_000)).catch(() => {});
         try { rmSync(frameDir, { recursive: true, force: true }); } catch { /* best-effort */ }
@@ -1932,88 +2033,102 @@ export function registerTools(server: McpServer, hub: ExtensionHub, version = "0
       // Hold first batches for unknown watches until this start has created its session (see
       // WatchRegistry.beginStart); the finally below replays them into it.
       watchRegistry.beginStart();
-      let startEnded = false;
-      const endStart = () => {
-        if (!startEnded) {
-          startEnded = true;
-          watchRegistry.endStart();
-        }
-      };
+      let started: WatchSession | undefined;
+      let newGroup = false;
       try {
-      const r = await hub.call("watch_start", { tabId: args.tabId, console: args.console ?? true });
-      if (r?.tabId == null || !r?.watchId) throw new Error("extension did not return the watch id/tab");
-      // Already watching this tab (e.g. after a server restart): adopt the existing browser-side
-      // group rather than starting a second one on top of it.
-      const existing = watchRegistry.get(r.watchId);
-      if (existing && !existing.isStopped) {
+        const r = await withRequestSignal(undefined, () =>
+          hub.call("watch_start", { tabId: args.tabId, console: args.console ?? true }));
+        if (r?.tabId == null || !r?.watchId) throw new Error("extension did not return the watch id/tab");
+        // Already watching this tab (e.g. after a server restart): adopt the existing browser-side
+        // group rather than starting a second one on top of it.
+        const existing = watchRegistry.get(r.watchId);
+        if (existing && !existing.isStopped) {
+          return textResult({
+            watching: true,
+            watchId: existing.watchId,
+            tabId: r.tabId,
+            url: r.url,
+            cursor: existing.cursorAt,
+            resumed: true,
+            inject: r.inject,
+            digestPath: existing.digestPath ?? undefined,
+          });
+        }
+
+        const session = watchRegistry.create(r.watchId, r.tabId, opts, now);
+        started = session;
+        newGroup = !r.resumed;
+        throwIfCancelled();
+        // Taken BEFORE the held first batches replay into the session, so watch_read({since: cursor})
+        // still returns them.
+        const startCursor = session.cursorAt;
+        const defaultBase = join(
+          homedir(),
+          ".browser-bridge",
+          "watch",
+          `watch-${new Date(now).toISOString().replace(/[:.]/g, "-")}`
+        );
+
+        if ((args.retain ?? "digest") !== "none") {
+          const digestPath = expandHome(args.digestPath || `${defaultBase}.jsonl`);
+          mkdirSync(dirname(digestPath), { recursive: true });
+          const sink = new CaptureSink(digestPath); // opens now - a bad path fails THIS call, not mid-stream
+          sink.append([{ kind: "watch-header", watchId: session.watchId, startedAt: now, rootTabId: r.tabId, version }]);
+          session.setSink(sink);
+          await sink.drain();
+        }
+
+        // Network capture serves BOTH consumers off one stream: the hub tap folds each row into the
+        // timeline, and the CaptureSink writes the full row (headers + bodies) to disk. The tap runs
+        // before the sink lookup in hub.onCapture, so neither depends on the other.
+        let banner = false;
+        let networkPath: string | undefined;
+        if (args.network) {
+          const base = expandHome(args.networkSavePath || (session.digestPath ?? defaultBase).replace(/\.jsonl$/, ""));
+          session.netCapture = {
+            basePath: base,
+            bodies: args.networkBodies !== false,
+            // A watch runs for hours; the default 500-entry ring would evict the recent window that
+            // net_get_requests serves. The JSONL is the complete record either way.
+            maxEntries: 2000,
+          };
+          networkPath = (await withRequestSignal(undefined, () => startWatchNetCapture(hub, session, r.tabId))) ?? undefined;
+          banner = true;
+        }
+
+        throwIfCancelled();
         return textResult({
           watching: true,
-          watchId: existing.watchId,
+          watchId: session.watchId,
           tabId: r.tabId,
           url: r.url,
-          cursor: existing.cursorAt,
-          resumed: true,
+          cursor: startCursor,
+          banner,
+          // What actually happened when the listener was injected. Surfaced because a failed injection
+          // is otherwise indistinguishable from a quiet user.
           inject: r.inject,
-          digestPath: existing.digestPath ?? undefined,
+          digestPath: session.digestPath ?? undefined,
+          networkPath,
+          redact: opts.redact,
+          note: "Browse normally, then call watch_read({since: cursor}) - it returns everything new plus the next cursor.",
         });
-      }
-
-      const session = watchRegistry.create(r.watchId, r.tabId, opts, now);
-      // Taken BEFORE the held first batches replay into the session, so watch_read({since: cursor})
-      // still returns them.
-      const startCursor = session.cursorAt;
-      const defaultBase = join(
-        homedir(),
-        ".browser-bridge",
-        "watch",
-        `watch-${new Date(now).toISOString().replace(/[:.]/g, "-")}`
-      );
-
-      if ((args.retain ?? "digest") !== "none") {
-        const digestPath = expandHome(args.digestPath || `${defaultBase}.jsonl`);
-        mkdirSync(dirname(digestPath), { recursive: true });
-        const sink = new CaptureSink(digestPath); // opens now - a bad path fails THIS call, not mid-stream
-        sink.append([{ kind: "watch-header", watchId: session.watchId, startedAt: now, rootTabId: r.tabId, version }]);
-        session.setSink(sink);
-      }
-
-      endStart(); // session + digest sink exist: replay the held first batches into them now
-
-      // Network capture serves BOTH consumers off one stream: the hub tap folds each row into the
-      // timeline, and the CaptureSink writes the full row (headers + bodies) to disk. The tap runs
-      // before the sink lookup in hub.onCapture, so neither depends on the other.
-      let banner = false;
-      let networkPath: string | undefined;
-      if (args.network) {
-        const base = expandHome(args.networkSavePath || (session.digestPath ?? defaultBase).replace(/\.jsonl$/, ""));
-        session.netCapture = {
-          basePath: base,
-          bodies: args.networkBodies !== false,
-          // A watch runs for hours; the default 500-entry ring would evict the recent window that
-          // net_get_requests serves. The JSONL is the complete record either way.
-          maxEntries: 2000,
-        };
-        networkPath = (await startWatchNetCapture(hub, session, r.tabId)) ?? undefined;
-        banner = true;
-      }
-
-      return textResult({
-        watching: true,
-        watchId: session.watchId,
-        tabId: r.tabId,
-        url: r.url,
-        cursor: startCursor,
-        banner,
-        // What actually happened when the listener was injected. Surfaced because a failed injection
-        // is otherwise indistinguishable from a quiet user.
-        inject: r.inject,
-        digestPath: session.digestPath ?? undefined,
-        networkPath,
-        redact: opts.redact,
-        note: "Browse normally, then call watch_read({since: cursor}) - it returns everything new plus the next cursor.",
-      });
+      } catch (error) {
+        const session = started;
+        if (session) {
+          await withRequestSignal(undefined, async () => {
+            let rollbackError: unknown;
+            if (newGroup) {
+              try {
+                await hub.call("watch_stop", { watchId: session.watchId, tabIds: [...session.tabs] });
+              } catch (e) { rollbackError = e; }
+            }
+            await finishWatch(hub, session);
+            if (rollbackError) throw new Error(`${error}. Could not stop browser watch ${session.watchId}: ${rollbackError}`);
+          });
+        }
+        throw error;
       } finally {
-        endStart();
+        watchRegistry.endStart();
       }
     }
   );
@@ -2062,12 +2177,15 @@ export function registerTools(server: McpServer, hub: ExtensionHub, version = "0
         const picked = rows.filter(
           (a) => a.seq > sinceSeq && (args.tabId === undefined || a.tabId === args.tabId) && (!include || include.has(a.kind))
         );
-        const page = picked.slice(0, limit);
-        if (args.format === "json") {
-          return textResult({ file: path, actions: page, more: picked.length > page.length, total: rows.length });
-        }
-        const header = `WATCH  file  ${path}  actions=${page.length}/${rows.length}`;
-        return textResult(renderActions(page, { multiTab: multiTab(page), header }));
+        return fitWatchPage(picked.slice(0, limit), (page) => {
+          const more = picked.length > page.length;
+          const nextCursor = String(page.at(-1)?.seq ?? sinceSeq);
+          if (args.format === "json") {
+            return JSON.stringify({ file: path, actions: page, nextCursor, more, remaining: picked.length - page.length, total: rows.length });
+          }
+          const header = `WATCH  file  ${path}  actions=${page.length}/${rows.length}  nextCursor=${nextCursor}  more=${more}`;
+          return renderActions(page, { multiTab: multiTab(page), header });
+        });
       }
 
       const session = args.watchId ? watchRegistry.get(args.watchId) : watchRegistry.sole();
@@ -2138,29 +2256,27 @@ export function registerTools(server: McpServer, hub: ExtensionHub, version = "0
       }
 
       const health = session.health(watchRegistry.extensionConnected, Date.now());
-      const nextCursor = `${session.watchId}.${session.epoch}:${Math.max(result.scannedTo, sinceSeq)}`;
-      const meta = {
-        nextCursor,
-        dropped: result.dropped,
-        more: result.more,
-        remaining: result.remaining,
-        reset: reset || undefined,
-        health,
-      };
+      return fitWatchPage(result.actions, (actions) => {
+        const omitted = result.actions.length - actions.length;
+        const scannedTo = omitted ? actions[actions.length - 1].seq : result.scannedTo;
+        const meta = {
+          nextCursor: `${session.watchId}.${session.epoch}:${Math.max(scannedTo, sinceSeq)}`,
+          dropped: result.dropped,
+          more: result.more || omitted > 0,
+          remaining: result.remaining + omitted,
+          reset: reset || undefined,
+          health,
+        };
+        if (args.format === "json") return JSON.stringify({ ...meta, actions });
 
-      if (args.format === "json") return textResult({ ...meta, actions: result.actions });
-
-      const parts: string[] = [];
-      // The meta (with nextCursor) goes FIRST: textResult hard-truncates at MAX_TEXT_CHARS, so a very
-      // large page would otherwise cut off the trailing cursor line and break the paging stream.
-      parts.push(JSON.stringify(meta));
-      if (reset) parts.push("NOTE  that cursor is from an earlier watch session (the server restarted) - serving from the start of the current one.");
-      if (result.dropped) parts.push(`NOTE  ${result.dropped} actions were evicted from the ring before this read.`);
-      const header =
-        `WATCH  ${health.state}  tabs=${health.tabs.join(",")}  actions=${result.actions.length}` +
-        `  dropped=${result.dropped}  more=${result.more}`;
-      parts.push(renderActions(result.actions, { multiTab: multiTab(result.actions), header }));
-      return textResult(parts.join("\n"));
+        const parts = [JSON.stringify(meta)];
+        if (reset) parts.push("NOTE  that cursor is from an earlier watch session (the server restarted) - serving from the start of the current one.");
+        if (result.dropped) parts.push(`NOTE  ${result.dropped} actions were evicted from the ring before this read.`);
+        const header = `WATCH  ${health.state}  tabs=${health.tabs.join(",")}  actions=${actions.length}` +
+          `  dropped=${result.dropped}  more=${meta.more}`;
+        parts.push(renderActions(actions, { multiTab: multiTab(actions), header }));
+        return parts.join("\n");
+      });
     }
   );
 
@@ -2209,22 +2325,8 @@ export function registerTools(server: McpServer, hub: ExtensionHub, version = "0
         // ours to finish, so report the failure rather than losing the timeline to it.
         extensionError = e instanceof Error ? e.message : String(e);
       }
-      // Detach every tab that got a network capture (the root plus any followed tabs), and close
-      // its sink so the JSONL is complete on disk rather than truncated at the last flush.
-      const persistenceErrors: unknown[] = [];
-      for (const tabId of session.netTabs) {
-        try {
-          await hub.call("debugger_detach", { tabId });
-        } catch {
-          /* tab gone or already detached */
-        }
-        await hub.closeCaptureSink(tabId).catch((error) => { persistenceErrors.push(error); });
-      }
-      session.stop(Date.now());
       const digestPath = session.digestPath;
-      watchRegistry.remove(session.watchId);
-      await session.drainSink().catch((error) => { persistenceErrors.push(error); });
-      if (persistenceErrors.length) throw persistenceErrors[0];
+      await withRequestSignal(undefined, () => finishWatch(hub, session));
       return textResult({
         stopped: true,
         watchId: session.watchId,
@@ -2364,6 +2466,10 @@ export function registerTools(server: McpServer, hub: ExtensionHub, version = "0
       } catch (err) {
         throwIfCancelled(); // continueOnError must never override request cancellation
         const message = err instanceof Error ? err.message : String(err);
+        const code = classifyError(err);
+        if ((name === "tab_new" && currentTask()?.current.mode) || ["HUMAN_TAKEOVER", "TARGET_LOST", "TARGET_REQUIRED", "FOREGROUND_REQUIRED", "FRAME_UNCONFIRMED", "CAPTURE_CHANGED"].includes(code)) {
+          return batchResult({ executed: results.length, total: actions.length, results, stoppedAt: i, failedTool: name, outcome: "error", code, error: message });
+        }
         if (continueOnError) {
           results.push({ index: i, tool: name, error: message, outcome: "error" });
           continue;
@@ -3131,7 +3237,12 @@ export async function writeRrwebHtml(savePath: string, events: any[], meta: { ti
 })();
 </script>
 </body></html>`;
-  await writeFileAsync(savePath, html, "utf8"); // off the shared event loop (replay can be 50MB+)
+  const release = reserveOutput(savePath);
+  try {
+    await writeFileAsync(savePath, html, "utf8");
+  } finally {
+    release();
+  }
   return Buffer.byteLength(html);
 }
 

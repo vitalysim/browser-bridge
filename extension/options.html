@@ -1,32 +1,77 @@
 <!DOCTYPE html>
-<html>
+<html lang="en">
 <head>
   <meta charset="utf-8">
   <title>Browser Bridge</title>
   <style>
-    body { font: 14px/1.5 -apple-system, system-ui, sans-serif; margin: 16px; min-width: 320px; color: #222; }
-    h1 { font-size: 16px; margin: 0 0 12px; }
-    label { display: block; margin: 10px 0 4px; font-weight: 600; }
-    input { width: 100%; box-sizing: border-box; padding: 6px 8px; font: inherit; border: 1px solid #bbb; border-radius: 6px; }
-    button { margin-top: 12px; padding: 6px 14px; font: inherit; border: 1px solid #888; border-radius: 6px; background: #f5f5f5; cursor: pointer; }
-    button:hover { background: #eee; }
-    #status { margin-top: 12px; padding: 8px 10px; border-radius: 6px; background: #f0f0f0; }
-    #status.connected { background: #e2f5e5; color: #1a6b2a; }
-    #status.disconnected, #status.no-token, #status.auth-failed, #status.token-rejected, #status.version-skew { background: #fdeaea; color: #8f2020; }
-    #status.connecting { background: #fdf6e2; color: #7a5b12; }
-    .hint { color: #666; font-size: 12px; margin-top: 8px; }
-    code { background: #f0f0f0; padding: 1px 4px; border-radius: 4px; }
+    :root { color-scheme:light dark; --green:#116c55; --edge:#dce4e3; --muted:#54666c; --paper:#fff; --ink:#162d35; --tint:#edf6f2 }
+    @media(prefers-color-scheme:dark){ :root { --edge:#34434a; --green:#266f5a; --paper:#172329; --ink:#eef6f8; --tint:#203932; --muted:#b4c5cc } }
+    * { box-sizing:border-box }
+    body { font:14px/1.45 system-ui,sans-serif; color:var(--ink); background:var(--paper); width:364px; margin:0 auto; padding:18px }
+    header { position:sticky; top:0; background:var(--paper); z-index:1; padding:10px 0; margin:-10px 0 -10px }
+    h1 { font-size:18px; letter-spacing:-.5px; margin:0 }
+    header,.row { display:flex; align-items:center; justify-content:space-between; gap:8px }
+    h2,summary { font-size:13px; font-weight:650; margin:0 0 8px }
+    section,details { margin-top:16px; padding-top:14px; border-top:1px solid var(--edge) }
+    p { margin:5px 0; overflow-wrap:anywhere }
+    .hint,#status { color:var(--muted); font-size:12px }
+    #status { margin:3px 0 12px }
+    #status.connected::before { content:"● "; color:#29ad86 }
+    label { display:flex; gap:8px; align-items:center; margin:9px 0 4px; font-size:13px }
+    input,select,button { font:inherit; color:inherit; border-radius:8px; border:1px solid var(--edge); background:var(--paper); padding:8px }
+    input:not([type=checkbox]),select { width:100% }
+    input[type=checkbox] { margin:0; accent-color:var(--green); width:16px; height:16px }
+    button,summary,select { cursor:pointer }
+    button { font-size:13px; font-weight:600; padding:7px 12px }
+    button:hover { filter:brightness(.94) }
+    button.primary { color:white; background:var(--green); border-color:transparent }
+    #targets { max-height:160px; overflow:auto }
+    #targets button { font-size:12px; padding:4px 8px }
+    #targets span { min-width:0; flex:1 }
+    #targets strong,#targets small { display:block; white-space:nowrap; text-overflow:ellipsis; overflow:hidden }
+    #targets strong { font-size:13px; font-weight:600 }
+    #targets small { color:var(--muted); font-size:11px }
+    #targets .paused { color:var(--ink); background:var(--tint); border-radius:8px; padding:6px }
+    #targets .row { margin-top:6px }
+    #permission { padding:10px; border-radius:10px; background:var(--tint); margin:10px 0 }
+    #permission p { font-size:13px; margin-bottom:8px }
+    #save { margin-top:12px }
+    #notice { font-size:12px }
   </style>
 </head>
 <body>
-  <h1>Browser Bridge</h1>
-  <div id="status">status: unknown</div>
-  <label for="token">Server token</label>
-  <input id="token" type="text" placeholder="paste token from ~/.browser-bridge/token" autocomplete="off">
-  <label for="port">Server port</label>
-  <input id="port" type="number" value="8765">
-  <button id="save">Save &amp; connect</button>
-  <p class="hint">The token is stored in <code>~/.browser-bridge/token</code> (it is never printed to the log). It is never sent to the server: both sides prove they know it with an HMAC challenge-response.</p>
+  <header><h1>Browser Bridge</h1><button class="primary" id="pause">Pause agent</button></header>
+  <div id="status" role="status">Connecting…</div>
+  <p id="controlError" role="alert" hidden></p>
+  <h2 id="activity" hidden>Agent tabs</h2>
+  <div id="targets"></div>
+  <p id="notice" role="status"></p>
+  <div id="permission" hidden><p id="effect"></p><button id="approve" class="primary">Allow once</button> <button id="deny">Decline</button></div>
+  <section>
+    <h2>Default for new tasks</h2>
+    <select aria-label="New task behavior" id="mode">
+      <option value="background">Background · separate window</option>
+      <option value="shared">Shared · inactive tabs</option>
+      <option value="foreground">Foreground · original behavior</option>
+    </select>
+    <p id="explain" class="hint"></p>
+    <label><input type="checkbox" id="takeover">Pause on my clicks, typing or scrolling</label>
+    <label><input type="checkbox" id="mute">Mute new agent tabs</label>
+    <label><input type="checkbox" id="protectClipboard">Ask before replacing the clipboard</label>
+    <label><input type="checkbox" id="askDownloads">Ask before downloading files</label>
+    <label><input type="checkbox" id="autoDebugger">Allow automatic debugger attachment</label>
+    <p class="hint">These controls apply to background and shared work. Debugging can show a banner and resize pages.</p>
+    <p class="hint" id="saved" role="status"></p>
+  </section>
+  <details id="connection">
+    <summary>Connection settings</summary>
+    <label for="token">Server token</label>
+    <input id="token" type="password" placeholder="Paste token from ~/.browser-bridge/token" autocomplete="off">
+    <label for="port">Server port</label>
+    <input id="port" type="number" required value="8765" min="1" max="65535">
+    <button id="save">Save &amp; connect</button>
+    <p class="hint">The extension stores your token locally. Paste it from <code>~/.browser-bridge/token</code>.</p>
+  </details>
   <script src="options.js"></script>
 </body>
 </html>

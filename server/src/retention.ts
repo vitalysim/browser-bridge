@@ -4,6 +4,7 @@
 // dirs) whose mtime is older than N days are removed. Only the direct children of those two dirs are
 // considered; playbooks/, the token and the logs are never touched.
 import { readdir, lstat, rm } from "fs/promises";
+import { outputInUse, reserveOutput } from "./output-path.js";
 import { join } from "path";
 
 export const RETENTION_DIRS = ["recordings", "watch"] as const;
@@ -24,8 +25,8 @@ export interface PruneResult {
 }
 
 /**
- * Delete entries in `dataDir/{recordings,watch}` last modified more than `days` ago. Files that are
- * still being written have a fresh mtime and are therefore never eligible. Never throws.
+ * Delete entries in `dataDir/{recordings,watch}` last modified more than `days` ago. Idle but reserved
+ * outputs and directories containing them are protected even when their mtime is old. Never throws.
  */
 export async function pruneOld(dataDir: string, days: number, now = Date.now(), dirs: readonly string[] = RETENTION_DIRS): Promise<PruneResult> {
   const out: PruneResult = { removed: [], bytes: 0, errors: 0 };
@@ -41,7 +42,12 @@ export async function pruneOld(dataDir: string, days: number, now = Date.now(), 
     }
     for (const name of names) {
       const p = join(dir, name);
+      let release: (() => void) | undefined;
       try {
+        // Leave fresh files alone without reserving them during startup.
+        if ((await lstat(p)).mtimeMs >= cutoff || outputInUse(p)) continue;
+        // Recheck under reservation in case a writer finished during the first stat.
+        release = reserveOutput(p);
         const st = await lstat(p);
         if (st.mtimeMs >= cutoff) continue;
         if (st.isFile() || st.isSymbolicLink()) {
@@ -54,6 +60,8 @@ export async function pruneOld(dataDir: string, days: number, now = Date.now(), 
         }
       } catch {
         out.errors++;
+      } finally {
+        release?.();
       }
     }
   }

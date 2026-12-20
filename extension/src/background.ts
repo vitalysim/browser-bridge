@@ -1,5 +1,7 @@
 /// <reference types="chrome" />
 
+import { isTimeout, withTimeout } from "./timeout";
+import { type FramePointer, activationCount, checkTask, countEffect, expectedInput, failure, isQuiet, needsDebuggerConsent, openQuietTab, route } from "./shared-browser";
 import { NetRing, applyRedirectResponse, capBody, Semaphore, type NetEntry } from "./net-capture.js";
 // Self-contained injected page helpers, kept in their own files so the two hot files stay small:
 // bbAct is the ONE find-and-act helper the interaction tools share; bbAxSnapshot is the ARIA walker.
@@ -37,6 +39,7 @@ let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
 // each open a second socket - a race that leaves a superseded socket flipping status underneath the
 // live one. Setting this before the await closes that window.
 let connecting = false;
+let connectionRevision = 0;
 
 // A reply frame larger than the server's maxPayload (256 MiB) would close the socket with 1009 and
 // fail every in-flight call, so anything past this threshold is refused with a structured error
@@ -46,27 +49,6 @@ const REPLY_MAX_BYTES = 64 * 1024 * 1024;
 function setStatus(status: string, detail = "") {
   chrome.storage.local.set({ bbStatus: status, bbDetail: detail, bbUpdated: Date.now() });
 }
-
-// ---- timeouts ----
-// No chrome.* call is guaranteed to settle: executeScript blocks while the page shows a JS dialog
-// (alert/confirm/prompt/beforeunload) or its renderer is hung, and debugger commands can wedge the same
-// way. Every such call goes through withTimeout so the agent gets an actionable error instead of a hang.
-
-class TimeoutError extends Error {
-  code = "TIMEOUT";
-}
-
-function withTimeout<T>(p: Promise<T>, ms: number, label: string | (() => string)): Promise<T> {
-  if (!(ms > 0) || !Number.isFinite(ms)) return p;
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  const t = new Promise<never>((_, reject) => {
-    timer = setTimeout(() => reject(new TimeoutError(typeof label === "function" ? label() : label)), ms);
-  });
-  p.catch(() => undefined); // the loser of the race must not surface as an unhandled rejection
-  return Promise.race([p, t]).finally(() => clearTimeout(timer));
-}
-
-const isTimeout = (e: unknown): boolean => e instanceof TimeoutError;
 
 const INJECT_TOP_MS = 10_000; // top frame of a tab
 const INJECT_CHILD_MS = 3_000; // child frames: best-effort, a wedged ad/embed is skipped and reported
@@ -140,6 +122,7 @@ function isCancelled(paramsOrId: object | string | null | undefined): boolean {
 }
 
 function throwIfCancelled(params: object): void {
+  checkTask(params);
   if (isCancelled(params)) throw new Error("Browser request cancelled");
 }
 
@@ -161,10 +144,17 @@ async function connect() {
   if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) return;
   if (pendingWs && (pendingWs.readyState === WebSocket.OPEN || pendingWs.readyState === WebSocket.CONNECTING)) return;
   connecting = true;
+  const revision = connectionRevision;
   try {
-    await connectNow();
+    await connectNow(revision);
+  } catch {
+    if (revision === connectionRevision) {
+      setStatus("disconnected", "Could not open the bridge connection. Check the port.");
+      scheduleReconnect();
+    }
   } finally {
     connecting = false;
+    if (revision !== connectionRevision) void connect();
   }
 }
 
@@ -180,8 +170,9 @@ async function healthAnswers(port: number): Promise<boolean> {
   }
 }
 
-async function connectNow() {
+async function connectNow(revision: number) {
   const { token, port } = await chrome.storage.local.get({ token: "", port: 8765 });
+  if (revision !== connectionRevision) return;
   if (!token) {
     setStatus("no-token", "Set the server token in the extension options.");
     return;
@@ -207,6 +198,7 @@ async function connectNow() {
     if (authed || authError || pendingWs !== socket) return;
     try {
       const out = await auth.step(JSON.parse(String(event.data)));
+      if (pendingWs !== socket || socket.readyState !== WebSocket.OPEN) return;
       if (out !== "ok") {
         if (socket.readyState === WebSocket.OPEN) socket.send(out);
         return;
@@ -230,14 +222,15 @@ async function connectNow() {
   const onAuthenticated = async () => {
     if (ws !== socket) return; // superseded by a newer connect() before we opened; don't touch globals
     reconnectDelay = 1_000;
-    setStatus("connected");
     // Re-announce live watch state on every connect. One mechanism covers both a server restart and
     // a service-worker respawn: the server rebinds its sessions instead of capturing into nothing.
     await ready();
+    if (ws !== socket || socket.readyState !== WebSocket.OPEN) return;
     const gapMs = lastAliveAt ? Date.now() - lastAliveAt : 0;
     socket.send(
       JSON.stringify({
         type: "hello",
+        sharedBrowser: true,
         version: VERSION,
         build: BUILD_AT,
         watch: {
@@ -260,6 +253,7 @@ async function connectNow() {
         captures: [...sessions.entries()].filter(([, s]) => s.netOn && s.persist).map(([tabId]) => tabId),
       })
     );
+    setStatus("connected");
     pumpOutbox(); // whatever was held while the socket was down
     void markAlive();
     if (pingTimer) clearInterval(pingTimer);
@@ -296,10 +290,10 @@ async function connectNow() {
     const params = msg.params ?? {};
     if (params && typeof params === "object") callIds.set(params, msg.id);
     try {
-      const result = await dispatch(msg.method, params);
-      reply = { id: msg.id, ok: true, result };
+      const { result, binding } = await route(msg.task, msg.method, params, () => managedDispatch(msg.method, params));
+      reply = { id: msg.id, ok: true, result, binding };
     } catch (err) {
-      reply = { id: msg.id, ok: false, error: err instanceof Error ? err.message : String(err) };
+      reply = { id: msg.id, ok: false, code: (err as any)?.code, error: err instanceof Error ? err.message : String(err) };
     }
     // Serialize once (this is the hot path). A frame larger than the server's maxPayload closes the
     // socket (1009) and fails EVERY in-flight call, so refuse it with a structured error instead.
@@ -381,6 +375,7 @@ async function connectNow() {
       );
       holdOff();
     } else if (!opened && (await healthAnswers(Number(port)))) {
+      if (revision !== connectionRevision || ws || pendingWs) return;
       // /health answers but the WebSocket upgrade was refused without a challenge: a pre-v2 server that
       // still requires ?token=. We will not send the token in the clear, so the versions must match.
       setStatus(
@@ -391,6 +386,7 @@ async function connectNow() {
       );
       holdOff();
     } else {
+      if (revision !== connectionRevision || ws || pendingWs) return;
       setStatus("disconnected", "Will retry automatically.");
     }
     scheduleReconnect();
@@ -2095,6 +2091,7 @@ function startLoadWait(
           if (reached) return {};
           const dialog = pendingDialogs.get(tabId);
           if (dialog) return { dialog }; // nothing will load while a dialog holds the page
+          if (opts.cancelKey) checkTask(opts.cancelKey);
           if (isCancelled(opts.cancelKey)) return {};
           let status: string | undefined;
           try {
@@ -2425,7 +2422,8 @@ function cdpTimeoutFor(method: string, params?: any): number {
   return CDP_CMD_MS;
 }
 
-function cmd(tabId: number, method: string, params?: any, timeoutMs = cdpTimeoutFor(method, params)): Promise<any> {
+async function cmd(tabId: number, method: string, params?: any, timeoutMs = cdpTimeoutFor(method, params), pointer?: FramePointer): Promise<any> {
+  if (method.startsWith("Input.dispatch")) await expectedInput(tabId, method, params, pointer);
   const p = new Promise<any>((resolve, reject) => {
     chrome.debugger.sendCommand({ tabId }, method, params ?? {}, (result) => {
       const err = chrome.runtime.lastError;
@@ -2474,6 +2472,7 @@ async function ensureAttached(tabId: number): Promise<Session> {
     let abandoned = false;
     const run = (async () => {
       await attach(tabId);
+      countEffect("debuggerAttaches");
       if (abandoned) {
         // Only tear down if no newer session was created for this tab meanwhile.
         if (!sessions.has(tabId)) await detachSession(tabId).catch(() => {});
@@ -2687,9 +2686,13 @@ async function withLiveTab(tab: chrome.tabs.Tab, params: any, trusted: boolean, 
   const kept = held !== null;
   let result: any;
   try {
+    throwIfCancelled(params);
     result = await run();
     // Let rAF-scheduled commits (React-Aria & co) land while frames are still being produced.
-    if (kept && !isCancelled(params)) await settleFrames(tabId, 2, 300);
+    if (kept && !isCancelled(params) && !await settleFrames(tabId, 2, 300) && isQuiet(params)) {
+      countEffect("frameTimeouts");
+      result = { ...result, renderingStalled: true, warning: "Action dispatched. Rendering unconfirmed. Verify the result before retrying." };
+    }
   } finally {
     if (held) releaseKeepAlive(tabId, held);
   }
@@ -2743,6 +2746,40 @@ async function reconcileDebuggerTargets(): Promise<void> {
   }
 }
 
+// Only shorten the lifetime of a debugger created by an isolated, one-shot operation.
+// A concurrent client or a stateful operation returns it to the normal idle policy.
+const transientTools = new Set(["screenshot", "click", "fill", "type", "hover", "press_key", "file_upload", "scroll"]);
+const inFlight = new Map<number, number>();
+const transientTimers = new Map<number, ReturnType<typeof setTimeout>>();
+async function managedDispatch(method: string, params: any) {
+  const id = params.tabId;
+  if (id == null || method === "debugger_status") return dispatch(method, params);
+  const pending = transientTimers.get(id);
+  const transient = !inFlight.has(id) && (
+    (pending != null && ["get_page_text", "wait_for", "snapshot", "ax_snapshot"].includes(method)) ||
+    (isQuiet(params) && transientTools.has(method) && (pending != null || (!sessions.has(id) && !attaching.has(id))))
+  );
+  clearTimeout(pending);
+  transientTimers.delete(id);
+  inFlight.set(id, (inFlight.get(id) ?? 0) + 1);
+  try {
+    return await dispatch(method, params);
+  } finally {
+    const remaining = inFlight.get(id)! - 1;
+    if (remaining) inFlight.set(id, remaining);
+    else inFlight.delete(id);
+    const s = sessions.get(id);
+    if (transient && s && !remaining) {
+      transientTimers.set(id, setTimeout(() => {
+        transientTimers.delete(id);
+        if (sessions.get(id) !== s || inFlight.has(id) || s.netOn || s.interceptOn || s.logOn ||
+            s.paused.size || s.refNodes.size || hasEmulation(id) || keepAlives.has(id) || pendingDialogs.has(id)) return;
+        void detachSession(id);
+      }, 8000));
+    }
+  }
+}
+
 function idleSweep() {
   const now = Date.now();
   for (const [tabId, s] of sessions) {
@@ -2755,7 +2792,7 @@ function idleSweep() {
     if (s.paused.size > 0) sweepPaused(tabId, s);
     // Live emulate_* overrides exist only while the debugger is attached: detaching would silently
     // revert the device/network/locale the agent set, so they count as activity until emulate_reset.
-    if (s.netOn || s.interceptOn || s.logOn || s.paused.size > 0 || hasEmulation(tabId)) continue;
+    if (inFlight.has(tabId) || pendingDialogs.has(tabId) || keepAlives.has(tabId) || s.netOn || s.interceptOn || s.logOn || s.paused.size > 0 || hasEmulation(tabId)) continue;
     if (now - s.lastUsedAt > IDLE_DETACH_MS) void detachSession(tabId);
   }
 }
@@ -3678,12 +3715,32 @@ async function viewportMeta(tab: chrome.tabs.Tab): Promise<any> {
 // `scale` is the FINAL output multiplier over CSS pixels (default 1 = CSS-resolution; 2 = retina).
 // CDP's clip.scale multiplies on top of the display's device pixel ratio, so we divide the DPR out to
 // keep output dimensions predictable (= CSS size × scale) and default file sizes reasonable.
+async function quietScreenshot(tab: chrome.tabs.Tab, params: any) {
+  const id = tab.id!;
+  if (needsDebuggerConsent() && !sessions.has(id) && !params.allowDebugger) {
+    throw failure("FOREGROUND_REQUIRED", "This image needs a debugger attachment, which may resize the human window. Use snapshot or explicitly request allowDebugger.");
+  }
+  const hidden = (await tabVisibility(tab))?.hidden ?? !tab.active;
+  await ensureAttached(id);
+  const held = hidden ? await acquireKeepAlive(id) : null;
+  try {
+    if (!(await settleFrames(id, 2, 750))) {
+      countEffect("frameTimeouts");
+      throw failure("FRAME_UNCONFIRMED", "No settled frames. Check page state before retrying the screenshot.");
+    }
+    const shot = await cdpScreenshot(tab, params);
+    return { ...shot, wasHidden: hidden, focusEmulated: !!held };
+  } finally {
+    if (held) releaseKeepAlive(id, held);
+  }
+}
+
 async function cdpScreenshot(tab: chrome.tabs.Tab, params: any): Promise<any> {
   const tabId = tab.id!;
   // Surface capture requires the tab to be visible/active, else it returns empty. Skip the switch
   // (and its settle) when it's already foregrounded - the common case in an agent loop.
   const win = await chrome.windows.get(tab.windowId!).catch(() => null);
-  const needsForeground = !tab.active || !win?.focused;
+  const needsForeground = !isQuiet(params) && (!tab.active || !win?.focused);
   if (needsForeground) {
     await chrome.tabs.update(tabId, { active: true });
     await chrome.windows.update(tab.windowId!, { focused: true }).catch(() => {});
@@ -3802,10 +3859,11 @@ async function trustedPasteImage(tab: chrome.tabs.Tab, params: any): Promise<any
 
   // trusted click → focuses the field + grants user activation for the clipboard write
   await cmd(tabId, "Input.dispatchMouseEvent", { type: "mouseMoved", x: loc.x, y: loc.y });
-  await cmd(tabId, "Input.dispatchMouseEvent", { type: "mousePressed", x: loc.x, y: loc.y, button: "left", buttons: 1, clickCount: 1 });
+  await cmd(tabId, "Input.dispatchMouseEvent", { type: "mousePressed", x: loc.x, y: loc.y, button: "left", buttons: 1, clickCount: 1 }, undefined, loc);
   await cmd(tabId, "Input.dispatchMouseEvent", { type: "mouseReleased", x: loc.x, y: loc.y, button: "left", buttons: 0, clickCount: 1 });
   await sleep(120);
 
+  throwIfCancelled(params);
   // write the image to the real clipboard (as PNG)
   const w = await inject(tab, bbClipboardWriteImage, [params.base64, params.mimeType ?? "image/png"], "MAIN");
   if (!w || w.error) {
@@ -3851,7 +3909,7 @@ async function cdpFrameOffset(tabId: number, frameId: number): Promise<{ x: numb
 // "locate" in the owning frame (scrolls it into view, focuses it, returns its frame-local centre),
 // then add the frame's offset in the page - from the same-origin frameElement chain the locate
 // itself computes, or CDP for cross-origin frames.
-async function locateForTrusted(tab: chrome.tabs.Tab, ref: number | null, selector: string | null): Promise<{ x: number; y: number; frameId: number; reResolved?: boolean }> {
+async function locateForTrusted(tab: chrome.tabs.Tab, ref: number | null, selector: string | null): Promise<FramePointer & { x: number; y: number; reResolved?: boolean }> {
   const { result: loc, frameId } = await actAllFrames(tab, ["locate", { ref, sel: selector, value: null } satisfies BbActParams]);
   if (!loc || loc.notFound || frameId == null) {
     throw new Error(ref != null ? `ref ${ref} is not in the page's ref registry - take a new snapshot` : `Element not found for selector: ${selector}`);
@@ -3868,7 +3926,7 @@ async function locateForTrusted(tab: chrome.tabs.Tab, ref: number | null, select
       y += off.y;
     }
   }
-  return { x, y, frameId, ...(loc.reResolved ? { reResolved: true } : {}) };
+  return { x, y, frameId, localX: loc.x, localY: loc.y, ...(loc.reResolved ? { reResolved: true } : {}) };
 }
 
 function staleRefMessage(ref: number | null, v: any): string {
@@ -3886,6 +3944,7 @@ async function trustedAction(tab: chrome.tabs.Tab, action: string, ref: number |
   const tabId = tab.id!;
   await ensureAttached(tabId);
   let x: number, y: number;
+  let pointer: FramePointer | undefined;
   let extra: any = {};
   let nodeId: number | null = null;
   if (ref != null && ref >= DEEP_REF_BASE) nodeId = await cdpResolveByRef(tabId, ref);
@@ -3894,6 +3953,7 @@ async function trustedAction(tab: chrome.tabs.Tab, action: string, ref: number |
       const loc = await locateForTrusted(tab, ref, selector);
       x = loc.x;
       y = loc.y;
+      pointer = loc;
       if (loc.reResolved) extra.reResolved = true;
     } catch (e) {
       if (ref != null || !selector) throw e;
@@ -3918,7 +3978,7 @@ async function trustedAction(tab: chrome.tabs.Tab, action: string, ref: number |
   await cmd(tabId, "Input.dispatchMouseEvent", { type: "mouseMoved", x, y, buttons: 0 });
   if (action === "hover") return { hovered: true, trusted: true, x, y, ...extra };
   if (action === "click") {
-    await cmd(tabId, "Input.dispatchMouseEvent", { type: "mousePressed", x, y, button: "left", buttons: 1, clickCount: 1 });
+    await cmd(tabId, "Input.dispatchMouseEvent", { type: "mousePressed", x, y, button: "left", buttons: 1, clickCount: 1 }, undefined, pointer);
     await cmd(tabId, "Input.dispatchMouseEvent", { type: "mouseReleased", x, y, button: "left", buttons: 0, clickCount: 1 });
     return { clicked: true, trusted: true, x, y, ...extra };
   }
@@ -3934,6 +3994,7 @@ async function cdpInput(tabId: number, params: any): Promise<any> {
   if (params.activate) {
     try {
       const tab = await chrome.tabs.get(tabId);
+      throwIfCancelled(params);
       await chrome.tabs.update(tabId, { active: true });
       await chrome.windows.update(tab.windowId!, { focused: true }).catch(() => {});
       await sleep(150);
@@ -4704,7 +4765,8 @@ async function dispatch(method: string, params: any): Promise<any> {
 
     case "tab_new": {
       let tab: chrome.tabs.Tab;
-      if (params.regularWindow) {
+      if (isQuiet(params)) tab = await openQuietTab(params);
+      else if (params.regularWindow) {
         const windows = await chrome.windows.getAll({ windowTypes: ["normal"] });
         const regular = windows.find(w => !w.incognito && w.focused) ?? windows.find(w => !w.incognito);
         if (regular?.id !== undefined) tab = await chrome.tabs.create({ url: params.url, windowId: regular.id });
@@ -4714,11 +4776,28 @@ async function dispatch(method: string, params: any): Promise<any> {
           tab = window.tabs[0];
         }
       } else tab = await chrome.tabs.create({ url: params.url });
-      const load = startLoadWait(tab.id!, { waitUntil: parseWaitUntil(params.waitUntil), cancelKey: params });
+      const quiet = isQuiet(params);
+      const load = startLoadWait(tab.id!, {
+        waitUntil: parseWaitUntil(params.waitUntil), cancelKey: params, targetUrl: quiet ? params.url : undefined,
+      });
+      try {
+        if (quiet && params.url !== "about:blank") {
+          const blank = await chrome.tabs.get(tab.id!);
+          if ([blank.url, blank.pendingUrl].some(url => url && url !== "about:blank")) {
+            throw failure("TARGET_LOST", "The new tab already navigated. Left the page untouched.");
+          }
+          throwIfCancelled(params);
+          await chrome.tabs.update(tab.id!, { url: params.url });
+        }
+      } catch (error) {
+        load.dispose();
+        throw error;
+      }
       const waited = await load.wait();
       const fresh = await chrome.tabs.get(tab.id!);
       return {
         tabId: fresh.id,
+        ...(isQuiet(params) ? { windowId: fresh.windowId, createdByAgent: true, active: fresh.active, muted: fresh.mutedInfo?.muted } : {}),
         title: fresh.title,
         url: fresh.url,
         incognito: fresh.incognito,
@@ -4728,6 +4807,7 @@ async function dispatch(method: string, params: any): Promise<any> {
     }
 
     case "tab_activate": {
+      countEffect("activations");
       const tab = await chrome.tabs.get(params.tabId);
       await chrome.tabs.update(tab.id!, { active: true });
       await chrome.windows.update(tab.windowId!, { focused: true });
@@ -4868,6 +4948,7 @@ async function dispatch(method: string, params: any): Promise<any> {
       if (params.path) {
         await ensureAttached(tab.id!);
         const nodeId = await cdpResolve(tab.id!, params.ref ?? null, params.selector ?? null);
+        throwIfCancelled(params);
         await cmd(tab.id!, "DOM.setFileInputFiles", { files: [params.path], nodeId });
         return { uploaded: params.path, trusted: true };
       }
@@ -4887,9 +4968,11 @@ async function dispatch(method: string, params: any): Promise<any> {
       const tab = await targetTab(params.tabId);
       const tabId = tab.id!;
       await ensureAttached(tabId);
+      throwIfCancelled(params);
       await chrome.tabs.update(tabId, { active: true });
       await chrome.windows.update(tab.windowId!, { focused: true });
       await sleep(150);
+      throwIfCancelled(params);
       const html = JSON.stringify(String(params.html ?? ""));
       const text = JSON.stringify(String(params.text ?? ""));
       await cdpEvaluate(tabId, `(async () => { await navigator.clipboard.write([new ClipboardItem({"text/html":new Blob([${html}],{type:"text/html"}),"text/plain":new Blob([${text}],{type:"text/plain"})})]); return true; })()`);
@@ -5317,6 +5400,8 @@ async function dispatch(method: string, params: any): Promise<any> {
       // need CDP. Routing a plain jpeg through CDP cost a debugger attach (and the banner) for nothing.
       const fmt: "png" | "jpeg" = params.format === "jpeg" ? "jpeg" : "png";
       const rich = params.fullPage || params.selector || params.scale || (params.format && params.format !== "png" && params.format !== "jpeg");
+      const quiet = isQuiet(params);
+      if (quiet && (rich || !tab.active)) return quietScreenshot(tab, params);
       if (rich) return cdpScreenshot(tab, params);
       // default: banner-free visible-viewport PNG. captureVisibleTab grabs the ACTIVE tab of the given
       // window, so what it actually requires is that our tab is active in its own window - not that
@@ -5344,22 +5429,30 @@ async function dispatch(method: string, params: any): Promise<any> {
           await sleep(100);
           cur = await chrome.tabs.get(tab.id!);
         }
+        const before = activationCount(cur.windowId!);
         const win = await chrome.windows.get(cur.windowId!);
+        if (quiet && (!cur.active || cur.windowId !== tab.windowId)) throw failure("CAPTURE_CHANGED", "Tab changed before capture. Retry by tab ID.");
         if (!cur.active) {
           await chrome.tabs.update(cur.id!, { active: true });
           await awaitPaint(cur, 350); // real paint signal, not a blind 350ms - see awaitPaint
         }
-        if (!win.focused) {
+        if (!quiet && !win.focused) {
           await chrome.windows.update(cur.windowId!, { focused: true }).catch(() => {});
           await sleep(60); // window raise - compositor only, no layout
         }
         // Started here so it overlaps the capture but still reflects the tab we are actually shooting.
         const metaPromise = viewportMeta(cur);
         const url = await chrome.tabs.captureVisibleTab(cur.windowId!, capOpts);
-        return { dataUrl: url, meta: await metaPromise };
+        const meta = await metaPromise;
+        if (quiet) {
+          const after = await chrome.tabs.get(tab.id!);
+          if (before !== activationCount(cur.windowId!) || !after.active || after.windowId !== cur.windowId)
+            throw failure("CAPTURE_CHANGED", "Tab changed during capture. Image discarded.");
+        }
+        return { dataUrl: url, meta };
       };
       // Share an identical capture that is already running (see captureInFlight).
-      const dedupeKey = `${tab.id}|${fmt}|${capOpts.quality ?? ""}`;
+      const dedupeKey = `${quiet}|${tab.id}|${fmt}|${capOpts.quality ?? ""}`;
       const once = (): Promise<{ dataUrl: string; meta: any }> => {
         const running = captureInFlight.get(dedupeKey);
         if (running) return running;
@@ -5380,11 +5473,14 @@ async function dispatch(method: string, params: any): Promise<any> {
         // never hard-fail just because the window was busy a moment ago.
         // A grab that hit the queue's hard timeout (wedged / dialog-frozen tab) goes straight to CDP:
         // retrying it through the same queue would only wait out another timeout.
+        if (quiet && isTimeout(e)) return quietScreenshot(tab, params);
         if (isTimeout(e)) return cdpScreenshot(tab, { ...params, format: fmt });
         if (!/quota|readback|Failed to capture|Cannot access contents/i.test(msg)) throw e;
         try {
           shot = await serializeCapture(tab.windowId!, grab);
-        } catch {
+        } catch (retryError) {
+          if ((retryError as any)?.code === "CAPTURE_CHANGED") throw retryError;
+          if (quiet) return quietScreenshot(tab, params);
           return cdpScreenshot(tab, { ...params, format: fmt });
         }
       }
@@ -5917,9 +6013,18 @@ async function dispatch(method: string, params: any): Promise<any> {
       };
       watchGroups.set(watchId, group);
       tabToWatch.set(tabId, watchId);
-      await registerWatchScripts(group.consoleMode !== "off");
-      await injectWatchNow(tabId, group.consoleMode);
-      await persistWatch();
+      try {
+        await registerWatchScripts(group.consoleMode !== "off");
+        await injectWatchNow(tabId, group.consoleMode);
+        await persistWatch();
+      } catch (error) {
+        // No watch id reached the server yet, so only the worker can roll this start back.
+        watchGroups.delete(watchId);
+        for (const id of group.tabs.keys()) if (tabToWatch.get(id) === watchId) tabToWatch.delete(id);
+        if (!watchGroups.size) await unregisterWatchScripts();
+        await persistWatch();
+        throw error;
+      }
       return { watching: true, watchId, tabId, url: tab.url, inject: lastInject.get(tabId) };
     }
 
@@ -6193,22 +6298,27 @@ chrome.webNavigation.onHistoryStateUpdated.addListener((d) => {
 chrome.downloads.onDeterminingFilename.addListener((_item, suggest) => {
   suggest(); // accept Chrome's tentative filename; avoids an interactive save-location prompt
 });
+// Invalidate callbacks before closing either socket. A late close, storage read, or
+// health response must not undo the latest connection settings.
+function restartConnection() {
+  connectionRevision++;
+  if (reconnectTimer) clearTimeout(reconnectTimer);
+  reconnectTimer = null;
+  if (pingTimer) clearInterval(pingTimer);
+  pingTimer = null;
+  ws?.close();
+  pendingWs?.close();
+  ws = pendingWs = null;
+  reconnectDelay = 1_000;
+  replacedUntil = 0;
+  void connect();
+}
 chrome.storage.onChanged.addListener((changes, area) => {
-  if (area === "local" && (changes.token || changes.port)) {
-    ws?.close();
-    pendingWs?.close();
-    reconnectDelay = 1_000;
-    replacedUntil = 0;
-    connect();
-  }
+  if (area === "local" && (changes.token || changes.port)) restartConnection();
 });
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (msg?.cmd === "reconnect") {
-    ws?.close();
-    pendingWs?.close();
-    reconnectDelay = 1_000;
-    replacedUntil = 0;
-    connect();
+    restartConnection();
     sendResponse({ ok: true });
     return false;
   }

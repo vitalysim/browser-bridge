@@ -1,5 +1,5 @@
-import { openSync, realpathSync, write, fsync, close } from "fs";
-import { basename, dirname, join, resolve } from "path";
+import { openSync, write, fsync, close } from "fs";
+import { outputInUse, reserveOutput } from "./output-path.js";
 import { log } from "./log.js";
 
 /** Injectable I/O for deterministic disk-full, short-write and fsync regression tests. */
@@ -14,22 +14,10 @@ const disk: SinkIO = {
   close,
 };
 
-// All sink kinds and MCP clients share ownership. Reserve BEFORE truncating and retain it through
-// the last queued write and close. Resolve directory/file symlinks as well as relative path aliases.
-const owners = new Map<string, CaptureSink>();
-function canonicalPath(path: string): string {
-  const absolute = resolve(path);
-  try { return realpathSync(absolute); }
-  catch (e: any) {
-    if (e?.code !== "ENOENT") throw e;
-    return join(realpathSync(dirname(absolute)), basename(absolute));
-  }
-}
-
 /** Ordered, owner-only JSONL persistence. append queues work; drain verifies it reached disk. */
 export class CaptureSink {
   readonly path: string;
-  private readonly key: string;
+  private readonly release: () => void;
   private fd: number;
   private closed = false;
   private queue: Promise<void> = Promise.resolve();
@@ -42,14 +30,17 @@ export class CaptureSink {
 
   constructor(path: string, private io: SinkIO = disk) {
     this.path = path;
-    this.key = canonicalPath(path);
-    if (owners.has(this.key)) throw new Error(`another active capture is already writing ${path}`);
-    this.fd = openSync(path, "w", 0o600);
-    owners.set(this.key, this);
+    this.release = reserveOutput(path);
+    try {
+      this.fd = openSync(path, "w", 0o600);
+    } catch (error) {
+      this.release();
+      throw error;
+    }
   }
 
   static pathInUse(path: string): boolean {
-    return owners.has(canonicalPath(path));
+    return outputInUse(path);
   }
 
   get error(): string | undefined { return this.failure?.message; }
@@ -101,7 +92,7 @@ export class CaptureSink {
     this.queue = this.queue.then(() => new Promise<void>((resolve) => {
       this.io.close(this.fd, (error) => {
         if (error) this.fail(error);
-        if (owners.get(this.key) === this) owners.delete(this.key);
+        this.release();
         this.errorListeners.clear();
         resolve();
       });

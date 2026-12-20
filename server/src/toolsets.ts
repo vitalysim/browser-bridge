@@ -10,6 +10,7 @@ export type Toolset = (typeof TOOLSETS)[number];
 // never silently hidden); a test asserts every currently registered tool is listed here explicitly.
 export const TOOL_GROUPS: Readonly<Record<string, Toolset>> = {
   // core: tabs, navigation, reading, interaction, page-level utilities
+  browser_task: "core",
   tabs_list: "core",
   tab_new: "core",
   tab_activate: "core",

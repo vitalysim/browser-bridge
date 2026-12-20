@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Browser Bridge (MCP)",
-  "version": "0.19.2",
+  "version": "0.20.0",
   "description": "Bridges this browser to a local MCP server so AI agents (Claude Code, Codex) can read and drive your real tabs.",
   "permissions": [
     "tabs",
@@ -35,5 +35,10 @@
       "128": "icons/icon128.png"
     }
   },
-  "options_page": "options.html"
+  "options_page": "options.html",
+  "commands": {
+    "pause-agent": {
+      "description": "Pause Browser Bridge automation"
+    }
+  }
 }

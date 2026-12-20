@@ -875,8 +875,9 @@ export class WatchSession {
    *  later (a link opened in a new tab) gets its own capture too - otherwise "capture everything"
    *  would quietly stop at the tab the watch started on. */
   netCapture: { basePath: string; bodies: boolean; maxEntries: number } | null = null;
-  /** Tabs that already have a network capture attached, so a re-announce doesn't double-attach. */
-  readonly netTabs = new Set<number>();
+  // Track pending attaches to avoid double attachment. Keep the exact handle through stop
+  // because the hub retires it as soon as the extension sends done.
+  readonly netSinks = new Map<number, Promise<AppendSink>>();
 
   // Causality bookkeeping - a short tail of recent user actions per tab, so a request that finished
   // AFTER a newer click is still attributed to the click that actually preceded its START (keeping
@@ -1437,6 +1438,15 @@ export class WatchRegistry {
     }
     for (const [tab, id] of [...this.byTab]) if (id === watchId) this.byTab.delete(tab);
     this.sessions.delete(watchId);
+  }
+
+  /** Commit pending bursts and wait for every digest, even if one fails. */
+  async shutdown(now: number): Promise<void> {
+    const results = await Promise.allSettled(this.list().map(async (session) => {
+      session.stop(now);
+      await session.drainSink();
+    }));
+    for (const result of results) if (result.status === "rejected") throw result.reason;
   }
 
   /** Called from the hub when the extension socket goes up or down. */

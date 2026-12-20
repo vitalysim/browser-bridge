@@ -6,7 +6,7 @@ import { versionSkewWarning } from "./version.js";
 import { log } from "./log.js";
 import { NOT_CONNECTED_MESSAGE, explainTimeout } from "./result.js";
 import { WS_AUTH_VERSION, newNonce, safeEqual, srvMac, verifyAuthReply } from "./ws-auth.js";
-import { cancellationError, requestSignal, throwIfCancelled } from "./request-context.js";
+import { currentTask, cancellationError, requestSignal, throwIfCancelled } from "./request-context.js";
 
 export const CALL_TIMEOUT_MS = 30_000;
 
@@ -43,7 +43,7 @@ export interface HubOptions {
 const WS_MAX_PAYLOAD = 256 * 1024 * 1024;
 
 interface Pending {
-  resolve: (v: unknown) => void;
+  resolve: (v: unknown, binding?: Partial<import("./request-context.js").BrowserTarget>) => void;
   reject: (e: Error) => void;
   timer: NodeJS.Timeout;
   socket: WebSocket; // the connection this call was sent on; used to reject it if that socket closes
@@ -80,7 +80,7 @@ export class ExtensionHub {
   private helloWatchers = new Set<(hello: any) => void>();
   /** What the connected extension announced. Its `build` stamp is the only reliable way to tell
    *  whether Chrome picked up a rebuild - reloading an unpacked extension gives no feedback. */
-  lastHello: { version?: string; build?: string; at: number } | null = null;
+  lastHello: { sharedBrowser?: boolean; version?: string; build?: string; at: number } | null = null;
   // Active on-disk capture sinks (persist:true captures), keyed by the tab being captured.
   private captureSinks = new Map<number, CaptureSink>();
   private retiringSinks = new Set<Promise<void>>();
@@ -213,6 +213,7 @@ export class ExtensionHub {
       log("[hub] replacing existing extension connection");
       this.ws.close(4000, "replaced by new connection");
     }
+    this.lastHello = null;
     this.ws = ws;
     log(`[hub] extension connected (${req.headers.origin})`);
     this.notifyConn(true);
@@ -229,7 +230,7 @@ export class ExtensionHub {
         return;
       }
       if (msg.type === "hello") {
-        this.lastHello = { version: msg.version, build: msg.build, at: Date.now() };
+        this.lastHello = { ...(msg.sharedBrowser ? { sharedBrowser: true } : {}), version: msg.version, build: msg.build, at: Date.now() };
         log(`[hub] extension hello: v${msg.version} (build ${msg.build ?? "unknown"})`);
         // Surface a version skew loudly, once per distinct mismatch - it silently breaks tools that
         // exist on only one side.
@@ -269,7 +270,7 @@ export class ExtensionHub {
       this.pending.delete(msg.id);
       clearTimeout(p.timer);
       p.cleanup();
-      if (msg.ok) p.resolve(msg.result);
+      if (msg.ok) p.resolve(msg.result, msg.binding);
       else {
         // Carry the extension's structured code (e.g. RESULT_TOO_LARGE) onto the Error so the server
         // classifier prefers it over parsing the message.
@@ -381,6 +382,10 @@ export class ExtensionHub {
     this.captureSinks.set(tabId, sink);
   }
 
+  activeCaptureSink(tabId: number): CaptureSink | undefined {
+    return this.captureSinks.get(tabId);
+  }
+
   async closeCaptureSink(tabId: number): Promise<number | undefined> {
     const s = this.captureSinks.get(tabId);
     if (!s) return undefined;
@@ -451,7 +456,8 @@ export class ExtensionHub {
       ...[...this.closedSessionSinks.values()].map((s) => s.drain()),
       ...this.retiringSinks,
     ];
-    await Promise.all(pending);
+    const results = await Promise.allSettled(pending);
+    for (const result of results) if (result.status === "rejected") throw result.reason;
   }
 
   // ---- sink lifecycle across an extension reconnect ----
@@ -616,6 +622,10 @@ export class ExtensionHub {
     throwIfCancelled(signal);
     const id = randomUUID();
     const socket = this.ws!;
+    const task = currentTask();
+    if (task && (task.current.mode || method === "browser_task") && !this.lastHello?.sharedBrowser) {
+      throw Object.assign(new Error("Reload the updated extension to use background tasks."), { code: "TARGET_LOST" });
+    }
     return new Promise((resolve, reject) => {
       const cleanup = () => signal?.removeEventListener("abort", onAbort);
       const cancel = (error: Error) => {
@@ -636,11 +646,23 @@ export class ExtensionHub {
       };
       const onAbort = () => cancel(cancellationError());
       const timer = setTimeout(() => cancel(new Error(explainTimeout(method, timeoutMs))), timeoutMs);
-      this.pending.set(id, { resolve, reject, timer, socket, cleanup });
+      const receive = (result: any, binding?: Partial<import("./request-context.js").BrowserTarget>) => {
+        if (task && binding) {
+          task.current.mode = binding.mode;
+          task.current.tabId = binding.tabId;
+          task.current.instance = binding.instance;
+          if (method === "tab_new" || method === "browser_task" || task.target.tabId == null) {
+            Object.assign(task.target, task.current);
+          }
+        }
+        resolve(result);
+      };
+      this.pending.set(id, { resolve: receive, reject, timer, socket, cleanup });
       signal?.addEventListener("abort", onAbort, { once: true });
       if (signal?.aborted) { onAbort(); return; }
       try {
-        socket.send(JSON.stringify({ id, method, params }));
+        socket.send(JSON.stringify({ id, method, params,
+          task: task ? { ...task.current, batch: task.batch, tool: task.tool } : undefined }));
         this.recordSink?.append([{ ts: Date.now(), method, params }]);
       } catch (e) {
         this.pending.delete(id);

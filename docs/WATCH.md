@@ -31,6 +31,14 @@ WATCH  live  tabs=5  actions=6  dropped=0  more=false
 | `watch_status` | Is watch mode running, on which tabs, and is capture actually live? No cursor, no actions |
 | `watch_stop` | Stop **this** watch (by `watchId`, or the current one), flush any in-progress typing burst, close the digest. Other watches keep running |
 
+When `more` is true, pass `nextCursor` back as `since` with the same filters. This works for live
+watches and saved digests. A page can contain fewer than `limit` actions when the encoded response
+would exceed the size limit. If a single action cannot fit, the tool reports `RESULT_TOO_LARGE`.
+
+Use separate paths for active captures and exports. If digest or network setup fails, the bridge
+rolls back a newly created watch. A successful `watch_stop` waits for the digest and network files
+to finish writing. Automatic retention skips active files even during long idle periods.
+
 The agent's own actions are told apart from yours: a click/fill/type/press_key/navigate/scroll/hover the
 agent issues while watching is labeled `[agent]` on its timeline line, so "what did *I* do" excludes what
 the agent did.

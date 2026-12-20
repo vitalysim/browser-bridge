@@ -157,3 +157,26 @@ scenario("concurrent-captures-cannot-truncate-the-same-file", async (c) => {
     c.expect(lines.length > 0 && lines.every((line) => JSON.parse(line).kind === "net"), "capture is empty or corrupted JSONL");
   } finally { for (const tabId of tabs) await c.call("debugger_detach", { tabId }).catch(() => {}); }
 });
+
+scenario("failed-watch-rolls-back-and-active-digest-rejects-screenshots", async (c) => {
+  const tabId = await c.open("basic.html");
+  const digestPath = join(outDir, "watch.jsonl");
+  const failed = await c.call("watch_start", { tabId, digestPath: outDir });
+  assert.equal(failed.isError, true);
+  const status = await c.call("watch_status");
+  assert.ok(!status.json.watches.some((w: any) => w.tabs.includes(tabId)));
+  const start = await c.call("watch_start", { tabId, digestPath });
+  assert.equal(start.json?.digestPath, digestPath);
+  assert.ok(!start.json.resumed);
+  try {
+    const before = readFileSync(digestPath);
+    const shot = await c.call("screenshot", { tabId, savePath: digestPath });
+    assert.equal(shot.isError, true);
+    assert.match(shot.text, /already writing/);
+    assert.deepEqual(readFileSync(digestPath).subarray(0, before.length), before);
+  } finally {
+    const stop = await c.call("watch_stop", { watchId: start.json.watchId });
+    assert.ok(!stop.isError, stop.text);
+  }
+  assert.equal(JSON.parse(readFileSync(digestPath, "utf8").split("\n")[0]).kind, "watch-header");
+});

@@ -77,6 +77,10 @@ if (retentionDays) {
 
 // Delivered to every connected agent (Claude Code + Codex) in the MCP initialize response.
 const PLAYBOOK_INSTRUCTIONS =
+  "Shared browser: for a user-opened or logged-in page, use tabs_list and browser_task(action=bind, tabId) on the matching existing tab. " +
+  "Never reopen it or guess between duplicates. For new work use browser_task(action=start) before tab_new. Keep one taskId per parallel job. " +
+  "Use snapshots before screenshots. Only tab_activate when the human asks to see progress. Stop on HUMAN_TAKEOVER, TARGET_LOST or FOREGROUND_REQUIRED. " +
+  "Release the task when done. Leave user tabs open. " +
   "Repeatable browser tasks can be saved as reusable 'playbooks' (Markdown) under ~/.browser-bridge/playbooks/*.md " +
   "(or ./playbooks/*.md in a project). Before a repeatable task, check there for a matching playbook and run it " +
   "(dry-run first). After resolving a new repeatable task, offer to save it: use playbook_record_start/stop to " +
@@ -106,6 +110,8 @@ const hub = new ExtensionHub(httpServer, token, VERSION);
 function handleWatchBatch(msg: any, receivedAt: number): void {
   {
     let session = msg.watchId ? watchRegistry.get(msg.watchId) : watchRegistry.forTab(msg.tabId);
+    // A late or buffered batch must not resurrect a stopped or rolled-back watch.
+    if (!session && msg.watchId && watchRegistry.stoppedInfo(msg.watchId)) return;
     // A watch_start is in flight and this batch may be its first: hold it until the session exists with
     // the caller's opts (see WatchRegistry.beginStart), instead of adopting it with defaults.
     if (!session && msg.watchId && watchRegistry.startPending) {
@@ -129,7 +135,7 @@ function handleWatchBatch(msg: any, receivedAt: number): void {
     // A tab the watch just followed needs its own network capture, or "capture everything" silently
     // stops at the tab the watch started on - which is exactly where an OAuth popup or a
     // target=_blank checkout flow goes.
-    if (session.netCapture && !session.netTabs.has(msg.tabId)) {
+    if (session.netCapture && !session.netSinks.has(msg.tabId)) {
       void startWatchNetCapture(hub, session, msg.tabId).catch((e) => {
         log(`[watch] could not capture network on tab ${msg.tabId}: ${e?.message ?? e}`);
       });
@@ -361,16 +367,11 @@ for (const sig of ["SIGINT", "SIGTERM"] as const) {
   process.on(sig, () => {
     if (shuttingDown) return;
     shuttingDown = true;
-    // Flush any pending typing burst into the digest before the sinks drain, or the tail of a watch
-    // session is lost on SIGTERM.
-    for (const s of watchRegistry.list()) {
-      try {
-        s.pump(Date.now(), true);
-      } catch {
-        /* best-effort */
-      }
-    }
-    void Promise.race([hub.drainSinks(), new Promise((r) => setTimeout(r, 2_000))]).then(
+    // Watch digests live outside the hub. A failed sink must not cut another drain short.
+    const drained = Promise.allSettled([watchRegistry.shutdown(Date.now()), hub.drainSinks()]).then((results) => {
+      for (const result of results) if (result.status === "rejected") throw result.reason;
+    });
+    void Promise.race([drained, new Promise((_, reject) => setTimeout(() => reject(new Error("sink drain timed out")), 2_000))]).then(
       () => process.exit(0),
       (error) => { log(`[shutdown] ${String(error)}`); process.exit(1); }
     );

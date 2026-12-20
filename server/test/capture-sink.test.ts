@@ -127,8 +127,9 @@ test("watch_stop cleans every sink and removes the watch before reporting a netw
   (hub as any).call = async () => ({ stopped: true });
   const session = watchRegistry.create("disk-error-watch", 1, defaultWatchOpts(), Date.now());
   const digest = new CaptureSink(digestPath);
-  session.setSink(digest); session.netTabs.add(1);
+  session.setSink(digest);
   const net = new CaptureSink(netPath, { ...io, sync: (_fd, cb) => cb(diskFull) });
+  session.netSinks.set(1, Promise.resolve(net));
   hub.registerCaptureSink(1, net);
   try {
     net.append([{ kind: "net" }]);
@@ -141,3 +142,42 @@ test("watch_stop cleans every sink and removes the watch before reporting a netw
     assert.equal(CaptureSink.pathInUse(netPath), false);
   } finally { watchRegistry.remove(session.watchId); digest.close(); await digest.drain(); rmSync(dir, { recursive: true, force: true }); }
 });
+
+for (const fail of [false, true]) {
+  test(`watch_stop waits for network done before detach reply (late ${fail ? "failure" : "success"})`, async () => {
+    const dir = temp(), path = join(dir, "net.jsonl");
+    const hub = new ExtensionHub(createServer(), "test");
+    const tools = new Map<string, (args: any) => Promise<any>>();
+    registerTools({ registerTool(name: string, _cfg: any, cb: any) { tools.set(name, cb); } } as any, hub);
+    let release!: () => void;
+    const delay = new Promise<void>(resolve => { release = resolve; });
+    const sink = new CaptureSink(path, { ...io, sync(fd, cb) {
+      void delay.then(() => fail ? cb(diskFull) : io.sync(fd, cb));
+    } });
+    const session = watchRegistry.create("late-network", 1, defaultWatchOpts(), Date.now());
+    session.netSinks.set(1, Promise.resolve(sink));
+    hub.registerCaptureSink(1, sink);
+    (hub as any).call = async (method: string) => {
+      if (method === "debugger_detach") (hub as any).onCapture({ tabId: 1, entries: [{ kind: "net" }], done: true });
+      return {};
+    };
+    try {
+      let finished = false;
+      const stop = tools.get("watch_stop")!({ watchId: session.watchId }).then(r => { finished = true; return r; });
+      await new Promise(resolve => setImmediate(resolve));
+      assert.equal(hub.activeCaptureSink(1), undefined);
+      assert.equal(finished, false);
+      release();
+      const r = await stop;
+      assert.equal(!!r.isError, fail);
+      if (fail) assert.match(r.content[0].text, /CAPTURE_IO_ERROR/);
+      else assert.equal(sink.written, 1);
+      assert.equal(CaptureSink.pathInUse(path), false);
+    } finally {
+      release();
+      watchRegistry.remove(session.watchId);
+      await hub.drainSinks();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+}

@@ -8,8 +8,8 @@
 </p>
 
 <p align="center">
-  <img alt="version" src="https://img.shields.io/badge/version-0.19.2-3f3f46?style=flat-square">
-  <img alt="tools" src="https://img.shields.io/badge/tools-78-3f3f46?style=flat-square">
+  <img alt="version" src="https://img.shields.io/badge/version-0.20.0-3f3f46?style=flat-square">
+  <img alt="tools" src="https://img.shields.io/badge/tools-79-3f3f46?style=flat-square">
   <img alt="protocol" src="https://img.shields.io/badge/MCP-streamable_HTTP-52525b?style=flat-square">
   <img alt="browser" src="https://img.shields.io/badge/Chrome%2FEdge-Manifest_V3-52525b?style=flat-square">
   <img alt="language" src="https://img.shields.io/badge/TypeScript-strict-3178c6?style=flat-square">
@@ -19,7 +19,7 @@
 
 Browser Bridge is a local **MCP server + Manifest V3 Chrome extension** that lets AI coding agents - **Claude Code** and **OpenAI Codex CLI** - control the Chrome you use every day. Because it runs *inside* your real profile, the agent inherits your cookies, `HttpOnly` sessions, SSO, and 2FA state automatically. Ask it to *"read my feed and summarize it"* or *"capture the API traffic on this page and show me the responses"* - and it works against the live, authenticated app.
 
-It ships **78 tools** spanning everyday browsing, DevTools-grade network capture, a full web-security testing toolkit, **playbooks** (saved, self-healing recipes), **session recording** - record an interaction into a self-contained, offline-faithful HTML replay (full-page, custom-designed player, with a smooth mouse-trail / click / keystroke overlay) and **export it to a high-resolution MP4** - and **watch mode**, which runs the whole thing in reverse: *you* browse, and the agent reads a live, labeled timeline of what you did and what the page sent.
+It ships **79 tools** spanning everyday browsing, DevTools-grade network capture, a full web-security testing toolkit, **playbooks** (saved, self-healing recipes), **session recording** - record an interaction into a self-contained, offline-faithful HTML replay (full-page, custom-designed player, with a smooth mouse-trail / click / keystroke overlay) and **export it to a high-resolution MP4** - and **watch mode**, which runs the whole thing in reverse: *you* browse, and the agent reads a live, labeled timeline of what you did and what the page sent.
 
 <p align="center">
   <img src="docs/replay.png" alt="Unbranded HTML replay with minimal playback controls and visible 2D, WebGL, same-origin iframe and shadow-DOM canvas recordings" width="820">
@@ -84,9 +84,9 @@ git pull --ff-only
 ( cd server    && npm run install-service )   # reinstall/restart the login service on macOS/Linux
 ```
 
-Then toggle Browser Bridge **Off → On** at `chrome://extensions` to load the rebuilt service worker. For a manually started server, stop the old process and run `cd server && npm start` instead. Use `bridge_status` to verify that **both** versions are `0.19.2`. Existing tokens and MCP client configuration stay valid.
+Then toggle Browser Bridge **Off → On** at `chrome://extensions` to load the rebuilt service worker. For a manually started server, stop the old process and run `cd server && npm start` instead. Use `bridge_status` to verify that **both** versions are `0.20.0`. Existing tokens and MCP client configuration stay valid.
 
-Version 0.19.2 removes the replay logo and decorative header, fixes recording startup/navigation loss and input masking, and makes canvas pixels and MP4 dimensions reliable. The appearance and rendering fixes apply to newly generated HTML; existing saved HTML keeps its embedded player.
+Version 0.20.0 adds [background work and logged-in tab handoff](docs/SHARED_BROWSER.md). Open the extension popup and select **Background** under **Default for new tasks** to make this the default. Existing clients keep foreground behavior unless they opt in or explicitly start a task.
 
 ## Why Browser Bridge?
 
@@ -142,6 +142,12 @@ Both Claude Code and Codex drive the same live browser through the same endpoint
   <img src="docs/architecture.svg" alt="Architecture - Claude Code and Codex CLI connect over streamable-HTTP MCP to the bridge server, which relays over an outbound token-authed WebSocket to the Chrome MV3 extension, which drives your real logged-in tabs" width="560">
 </p>
 
+## Sharing Chrome with an agent
+
+**“I signed in on tab XYZ. Please fill the form there.”** The agent can use `tabs_list`, bind the matching ID with `browser_task`, then fill the original page while you work in another tab. You can watch the agent. By default, clicking, typing or scrolling in its page pauses work there. Use **Resume** next to that tab in the popup. **Pause agent** and **Resume agent** control a separate global pause.
+
+For new work, `browser_task({action:"start"})` followed by `tab_new` opens a muted tab in a separate unfocused window in the same profile. Chrome prompts, site popups and the debugger banner can still appear. See [modes, approvals and examples](docs/SHARED_BROWSER.md).
+
 ## Features & tools
 
 - **Batch multi-step work** - `browser_batch` runs a predictable sequence (`navigate → click → fill → press_key → screenshot`) in **one round trip instead of five**. The per-call round trip, not the browser, is what makes multi-step tasks slow, so this is the single largest speedup available.
@@ -158,6 +164,7 @@ Both Claude Code and Codex drive the same live browser through the same endpoint
 
 | Tool | Description |
 |---|---|
+| `browser_task` | Start background work, bind an existing tab, inspect progress and child tabs, or release the target. Use a separate `taskId` for each concurrent job. |
 | `tabs_list` · `tab_new` · `tab_activate` · `tab_close` | Manage tabs. `tabs_list(short:true)` returns id/title/origin/active only (no path/query), for quickly identifying tabs without echoing full URLs |
 | `navigate` · `go_back` · `go_forward` · `wait_for` | Navigation. `waitUntil: "load"` (default) / `"domcontentloaded"` / `"none"`; a load that hits the ~20s cap returns `loadTimedOut:true` instead of looking like success, and a navigation blocked by a `beforeunload` dialog reports it. `wait_for` waits for a `selector`, visible `text`, or `role`+`name`, in **every frame and open shadow root**, for `state: "visible"` (default) / `"attached"` / `"hidden"` / `"detached"`; an invalid selector fails immediately; with no target it sleeps `timeoutMs` (default 1000ms) |
 | `handle_dialog` | Accept or dismiss an open `alert`/`confirm`/`prompt` (`accept`, `promptText`). **Chrome limit:** a debugger can only answer a dialog that opened while it was attached; a dialog that opened earlier is reported as not answerable and must be closed by the user. Avoid that by passing `onDialog` to the action that opens it (below) |
@@ -457,6 +464,7 @@ bearer_token_env_var = "BROWSER_BRIDGE_TOKEN"
 
 **Shipped** (newest first):
 
+- **v0.20.0 · Shared browsing** - pinned tasks, in-place handoff, background windows, human takeover and one-time approvals.
 - **v0.19.2 · Reliable recording and clean replay** - unbranded HTML player with compact controls; recording startup, duplicate-start and rapid-navigation fixes; shadow-input/contenteditable/keystroke masking; visible 2D/WebGL/iframe/shadow canvas pixels with document-aware seeking; exact MP4 dimensions, compatible legacy exports and failure cleanup. **255 server tests and 95 e2e tests pass**, including six new recording regression scenarios with screenshot and decoded-video pixel assertions. → [Recording details](docs/RECORDING.md)
 - **v0.19–0.19.1 · Reliable agents and full tool coverage** - bounded browser operations, dialog handling, realistic pointer events, better snapshots and form filling, authenticated WebSocket challenge-response, owner-only data files, configurable toolsets and full e2e coverage of all 78 tools. → [Release notes](https://github.com/vitalysim/browser-bridge/releases/tag/v0.19.1)
 - **v0.18.1 · Concurrency correctness** - found by stress-testing with several agents driving real navigation and clicking at once. **`screenshot` could return another tab's pixels**: `captureVisibleTab` shoots whichever tab is *active* in the window, and the activation sat outside the capture lock, so concurrent callers stole each other's active tab - **12 of 16 concurrent captures came back as a different page, reported as success**, which for an agent is worse than an error. Activation and capture are now atomic per window. **`wait_for` no longer fails on the commonest usage**: a poll landing while the page committed a navigation threw `Frame with ID 0 was removed` (14 of 24 failures at 8 clients) - a failed poll is just "not there yet". Captures also serialize per window instead of tripping Chrome's capture quota, wait for a **real paint signal** (two `requestAnimationFrame` ticks) rather than a blind 350 ms, and **share an in-flight capture** of the same tab. Net: **19 errors → 0** across 648 calls, screenshot p95 **~9 s → 6.7 s**, same-tab bursts p95 **~5 s → 0.85 s**, and 16/16 captures return the right tab.

@@ -3,6 +3,12 @@
 // oversized result WITHOUT producing invalid JSON an agent can't parse.
 
 export type ErrorCode =
+  | "HUMAN_TAKEOVER"
+  | "TARGET_LOST"
+  | "TARGET_REQUIRED"
+  | "FOREGROUND_REQUIRED"
+  | "FRAME_UNCONFIRMED"
+  | "CAPTURE_CHANGED"
   | "CANCELLED"
   | "CAPTURE_IO_ERROR"
   | "TIMEOUT"
@@ -14,6 +20,12 @@ export type ErrorCode =
   | "UNKNOWN";
 
 const KNOWN_CODES: ReadonlySet<string> = new Set<ErrorCode>([
+  "HUMAN_TAKEOVER",
+  "TARGET_LOST",
+  "TARGET_REQUIRED",
+  "FOREGROUND_REQUIRED",
+  "FRAME_UNCONFIRMED",
+  "CAPTURE_CHANGED",
   "CANCELLED",
   "CAPTURE_IO_ERROR",
   "TIMEOUT",

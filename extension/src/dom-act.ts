@@ -206,6 +206,8 @@ export async function bbAct(op: string, p: BbActParams): Promise<any> {
     },
   };
   if (op === "__logic") return L;
+  const guard = (window as any).__bbGuard;
+  if (guard?.stopped) return { error: "Paused by human interaction" };
 
   try {
     return await run();
@@ -490,6 +492,7 @@ export async function bbAct(op: string, p: BbActParams): Promise<any> {
       // Deferred: the injected function returns BEFORE page key handlers run, so a handler that opens
       // alert()/confirm() (or a submit that navigates) can't wedge executeScript.
       defer(() => {
+        if (guard?.stopped) return;
         try {
           const down = target.dispatchEvent(new KeyboardEvent("keydown", init));
           const printable = k.key.length === 1 && !k.ctrl && !k.meta;
@@ -878,6 +881,7 @@ export async function bbAct(op: string, p: BbActParams): Promise<any> {
       // Deferred to a macrotask so this injected function RETURNS before any page handler runs: a
       // handler that calls alert()/confirm() would otherwise block executeScript indefinitely.
       defer(() => {
+        if (guard?.stopped) return;
         try {
           let pdPrevented = false, mdPrevented = false;
           for (const step of L.mouseSequence(false)) {

@@ -8,9 +8,9 @@ import { tmpdir } from "os";
 import { join } from "path";
 import { findWatchNetRow } from "../src/tools.js";
 
-// A minimal stand-in for WatchSession — findWatchNetRow only reads netCapture + netTabs.
+// A minimal stand-in for WatchSession — findWatchNetRow only reads netCapture + netSinks keys.
 function fakeSession(basePath: string, netTabs: number[]): any {
-  return { netCapture: { basePath }, netTabs };
+  return { netCapture: { basePath }, netSinks: new Map(netTabs.map(id => [id, null])) };
 }
 
 test("findWatchNetRow returns the last matching row and searches all attached tabs", () => {
@@ -42,7 +42,7 @@ test("findWatchNetRow returns the last matching row and searches all attached ta
 });
 
 test("findWatchNetRow returns null when the session has no network capture", () => {
-  assert.equal(findWatchNetRow({ netCapture: null, netTabs: [] } as any, "R1"), null);
+  assert.equal(findWatchNetRow({ netCapture: null, netSinks: new Map() } as any, "R1"), null);
 });
 
 test("findWatchNetRow ignores a substring hit that is not a real net row for that id", () => {
